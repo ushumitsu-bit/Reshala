@@ -54,6 +54,8 @@ def build_support_keyboard(client_id, user_info=None, balance_data=None, is_susp
     if nav_row3: rows.append(nav_row3)
     
     rows.append([InlineKeyboardButton("🩺 Диагностика", callback_data=f"sup_act:{client_id}:diagnose")])
+    if os.environ.get('CHEBURCHECK_MANUAL_ENABLED') == '1':
+        rows.append([InlineKeyboardButton('🔎 Cheburcheck · списки', callback_data=f'sup_act:{client_id}:ch_menu')])
     if os.environ.get('BSCHEKER_PILOT_ENABLED') == '1':
         rows.append([InlineKeyboardButton('📡 BSCHEKER · тест', callback_data=f'sup_act:{client_id}:bs_quote')])
 

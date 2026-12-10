@@ -294,6 +294,11 @@ async def support_action_callback(update: Update, context: ContextTypes.DEFAULT_
         await query.answer()
         return
     
+    if action == 'ch_menu' or action.startswith(('chp', 'chh')):
+        from bot.handlers.cheburcheck_manual import handle_cheburcheck
+        await handle_cheburcheck(query, client_id, action)
+        return
+
     if action in ('bs_quote', 'bs_start', 'bs_result') or action.startswith(('bp', 'bh', 'bo', 'bq', 'bc', 'br', 'bu')):
         from bot.handlers.bscheker_pilot import handle_pilot
         await handle_pilot(query, context, client_id, action)
