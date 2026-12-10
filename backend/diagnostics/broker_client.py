@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import re
 import time
 from urllib.parse import urlsplit
 
 import httpx
 
 from .core import ProbeEvidence
+from .bscheker_preview import PreviewError, Target, Unit, _target_string
 from .probe_jobs import ProbeError, ProbeOutcome
 from .probe_plan import ProbePlan
 from .shared_probe_broker import BrokerQuote
@@ -56,6 +58,36 @@ class RemoteProbeBroker:
             return body
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise ProbeError('broker unavailable or outcome unknown') from exc
+
+    async def catalog(self) -> tuple[dict[str, Target], list[tuple[Unit, bool]]]:
+        try:
+            response = await self._client.get(self._base + '/catalog', headers=self._headers,
+                                              follow_redirects=False, timeout=httpx.Timeout(20, connect=5))
+            response.raise_for_status()
+            body = response.json()
+            targets, units = body['targets'], body['units']
+            if not isinstance(targets, dict) or len(targets) > 100 or not isinstance(units, list) or len(units) > 100:
+                raise ValueError('invalid catalogue')
+            safe_targets = {}
+            for alias, item in targets.items():
+                if (not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', alias)
+                        or not isinstance(item, dict) or set(item) != {'address', 'port'}):
+                    raise ValueError('invalid target')
+                target = Target(item['address'], item['port'])
+                _target_string(target)
+                safe_targets[alias] = target
+            safe_units, seen = [], set()
+            for item in units:
+                if (not isinstance(item, dict) or set(item) != {'identifier', 'operator', 'region', 'available'}
+                        or any(not isinstance(item[k], str) or not 1 <= len(item[k]) <= 128
+                               for k in ('identifier', 'operator', 'region'))
+                        or type(item['available']) is not bool or item['identifier'] in seen):
+                    raise ValueError('invalid unit')
+                seen.add(item['identifier'])
+                safe_units.append((Unit(item['identifier'], item['operator'], item['region']), item['available']))
+            return safe_targets, safe_units
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, PreviewError, AttributeError) as exc:
+            raise ProbeError('broker catalogue unavailable') from exc
 
     async def quote(self, project: str, plan: ProbePlan, *, staff_id: int, client_id: int,
                     chat_id: int, ticket_id: int) -> BrokerQuote:

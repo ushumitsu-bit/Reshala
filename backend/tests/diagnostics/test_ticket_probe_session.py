@@ -94,6 +94,16 @@ class TicketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.session.start(**self.ids)).state, 'done')
         with self.assertRaises(ProbeError): await self.session.start(**self.ids)
 
+    async def test_old_confirmation_never_starts_a_new_quote(self):
+        await self.session.quote(**self.ids, selected_target_id='bridge')
+        with self.assertRaises(ProbeError):
+            await self.session.start(**self.ids, expected_quote_id='other-quote')
+        with self.assertRaises(ProbeError):
+            await self.session.receipt(**self.ids, expected_quote_id='other-quote')
+        self.broker.start_quoted.assert_not_awaited()
+        self.broker.receipt.assert_not_awaited()
+        self.assertEqual(self.tickets.doc['probe_session']['state'], 'quoted')
+
     async def test_completed_receipt_is_readable_without_new_paid_request(self):
         evidence = ProbeEvidence('bscheker-tcp', 'bridge', 'МТС', 'szfo', 'failed', self.now)
         self.broker.start_quoted.return_value = ProbeOutcome('job', 'done', evidence)

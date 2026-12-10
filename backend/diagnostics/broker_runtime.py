@@ -23,7 +23,7 @@ _OPERATORS = {'МТС': 'mts', 'Билайн': 'beeline', 'МегаФон': 'meg
 _DISTRICTS = {'cfo', 'szfo', 'pfo', 'urfo', 'sfo', 'dfo', 'yufo', 'skfo', 'kgd', 'krym'}
 _PROVIDER_DISTRICTS = {'cfo': 'цфо', 'szfo': 'сзфо', 'pfo': 'пфо', 'urfo': 'уфо',
                        'sfo': 'сфо', 'dfo': 'дфо', 'yufo': 'юфо', 'skfo': 'скфо',
-                       'kgd': 'kgd', 'krym': 'krym'}
+                       'kgd': 'kgd', 'krym': 'крым'}
 _KEYS = {'enabled', 'provider_url', 'provider_key_file', 'binding_key_file', 'data_dir',
          'monthly_limit_kopeks', 'per_job_limit_kopeks', 'port', 'projects', 'units'}
 

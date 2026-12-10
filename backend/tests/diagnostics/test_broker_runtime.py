@@ -105,6 +105,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(quote.status_code, 200)
                 self.assertEqual(quote.json()['cost_kopeks'], 20)
 
+    async def test_catalogue_is_project_scoped_and_offline_units_are_not_selectable(self):
+        token2 = 'b' * 40
+        file2 = self.write_secret('project2', token2)
+        self.config['projects']['saccess'] = {'token_file': str(file2),
+            'targets': {'only-saccess': {'address': 'other.example.com', 'port': 443}}}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.provider)) as provider:
+            app = build_runtime(self.config, provider)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('127.0.0.1', 42)),
+                                         base_url='http://broker') as client:
+                first = await client.get('/catalog', headers={'Authorization': 'Bearer ' + self.token})
+                second = await client.get('/catalog', headers={'Authorization': 'Bearer ' + token2})
+                self.assertEqual(set(first.json()['targets']), {'entry'})
+                self.assertEqual(set(second.json()['targets']), {'only-saccess'})
+                self.assertTrue(first.json()['units'][0]['available'])
+
+        def offline(req):
+            return httpx.Response(503)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as provider:
+            app = build_runtime(self.config, provider)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('127.0.0.1', 42)),
+                                         base_url='http://broker') as client:
+                result = await client.get('/catalog', headers={'Authorization': 'Bearer ' + self.token})
+                self.assertEqual(result.status_code, 200)
+                self.assertFalse(result.json()['units'][0]['available'])
+
     def test_owner_only_config_and_singleton_lock(self):
         config_path = self.root / 'config.json'
         config_path.write_text(json.dumps(self.config, ensure_ascii=True), encoding='ascii')

@@ -77,6 +77,30 @@ def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, 
                    'reused': result.reused, 'cost_overrun': result.cost_overrun}
         return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
 
+    @app.get('/catalog')
+    async def catalog(request: Request):
+        project = identity(request)
+        if project is None:
+            return reject(403, 'not_authorized')
+        try:
+            try:
+                availability = await broker._unit_verifier.availability(broker.units)
+            except (ProbeError, httpx.HTTPError):
+                # Keep the immutable registry available for receipt recovery;
+                # no unavailable unit can be selected for a new paid check.
+                availability = {}
+            targets = broker.targets[project]
+            payload = {
+                'targets': {alias: {'address': target.address, 'port': target.port}
+                            for alias, target in targets.items()},
+                'units': [{'identifier': unit.identifier, 'operator': unit.operator, 'region': unit.region,
+                           'available': availability.get(unit.identifier) is True}
+                          for unit in sorted(broker.units, key=lambda x: x.identifier)],
+            }
+            return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+        except (ProbeError, KeyError, ValueError, AttributeError, httpx.HTTPError):
+            return reject(503, 'catalog_unavailable')
+
     @app.post('/quote')
     async def quote(request: Request):
         project = identity(request)

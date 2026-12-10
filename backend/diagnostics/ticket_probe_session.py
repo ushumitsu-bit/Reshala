@@ -58,11 +58,16 @@ class TicketProbeSession:
             raise ProbeError('ticket changed during quote')
         return result
 
-    async def start(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int) -> ProbeOutcome:
+    async def start(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int,
+                    expected_quote_id: str | None = None) -> ProbeOutcome:
         ids = {'staff_id': staff_id, 'client_id': client_id, 'chat_id': chat_id, 'ticket_id': ticket_id}
         base = self._base(ids)
         selector = base | {'probe_session.staff_id': staff_id, 'probe_session.state': 'quoted',
                            'probe_session.expires_at': {'$gt': self.clock()}}
+        if expected_quote_id is not None:
+            if not isinstance(expected_quote_id, str) or not expected_quote_id.isascii() or not 1 <= len(expected_quote_id) <= 64:
+                raise ProbeError('invalid confirmation')
+            selector['probe_session.quote_id'] = expected_quote_id
         claimed = self.adapter.db.tickets.find_one_and_update(selector,
             {'$set': {'probe_session.state': 'starting', 'probe_session.started_at': self.clock()}},
             return_document=ReturnDocument.AFTER)
@@ -89,11 +94,17 @@ class TicketProbeSession:
             raise ProbeError('ticket changed during probe; outcome remains in broker')
         return result
 
-    async def receipt(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int) -> ProbeOutcome:
+    async def receipt(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int,
+                      expected_quote_id: str | None = None) -> ProbeOutcome:
         ids = {'staff_id': staff_id, 'client_id': client_id, 'chat_id': chat_id, 'ticket_id': ticket_id}
         base = self._base(ids)
-        ticket = self.adapter.db.tickets.find_one(base | {'probe_session.staff_id': staff_id,
-            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering', 'done']}})
+        selector = base | {'probe_session.staff_id': staff_id,
+            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering', 'done']}}
+        if expected_quote_id is not None:
+            if not isinstance(expected_quote_id, str) or not expected_quote_id.isascii() or not 1 <= len(expected_quote_id) <= 64:
+                raise ProbeError('invalid confirmation')
+            selector['probe_session.quote_id'] = expected_quote_id
+        ticket = self.adapter.db.tickets.find_one(selector)
         if not ticket or not isinstance(ticket.get('probe_session'), dict):
             raise ProbeError('unresolved probe not found')
         session = ticket['probe_session']

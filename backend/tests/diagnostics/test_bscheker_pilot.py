@@ -10,6 +10,8 @@ from diagnostics.core import ProbeEvidence
 from diagnostics.probe_jobs import ProbeError, ProbeOutcome
 from diagnostics.shared_probe_broker import BrokerQuote
 from diagnostics.ticket_probe import TicketQuote
+from diagnostics.bscheker_preview import Unit
+from diagnostics.probe_selection import HostOption, host_alias, unit_alias
 
 
 class PilotTests(unittest.IsolatedAsyncioTestCase):
@@ -23,6 +25,9 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
             start=AsyncMock(return_value=ProbeOutcome('job', 'done', ProbeEvidence(
                 'bscheker-tcp', pilot.TARGET_ID, 'МТС', 'pfo', 'failed', datetime.now(timezone.utc)))),
             receipt=AsyncMock(return_value=ProbeOutcome('job', 'unknown')))
+        self.host = HostOption(host_alias('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', pilot.TARGET), 'test host', pilot.TARGET)
+        self.unit = Unit('mts|пфо|on', 'МТС', 'pfo')
+        self.session.adapter.choices = AsyncMock(return_value=([self.host], [(self.unit, True)]))
         self.tasks = []
         def create_task(coro):
             self.tasks.append(coro)
@@ -36,29 +41,49 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: [item.stop() for item in patches])
 
     async def test_quote_shows_cost_and_does_not_start_paid_request(self):
-        await pilot.handle_pilot(self.query, self.context, 123, 'bs_quote')
+        await pilot.handle_pilot(self.query, self.context, 123, 'bq' + self.host.alias + '_' + unit_alias(self.unit))
         self.session.quote.assert_awaited_once()
         self.session.start.assert_not_awaited()
         text = self.message.reply_text.await_args.args[0]
         self.assertIn('0.20', text)
         self.assertIn('ПФО', text)
-        self.assertIn('конкретного города', text)
+        self.assertIn('VPN-туннеля', text)
+        markup = self.message.reply_text.await_args.kwargs['reply_markup']
+        callback = markup.inline_keyboard[0][0].callback_data
+        self.assertTrue(callback.endswith(':bcquote-id'))
+
+    async def test_menu_requires_host_and_operator_selection_before_quote(self):
+        await pilot.handle_pilot(self.query, self.context, 123, 'bs_quote')
+        self.session.quote.assert_not_awaited()
+        markup = self.message.reply_text.await_args.kwargs['reply_markup']
+        self.assertTrue(markup.inline_keyboard[0][0].callback_data.endswith(':bh' + self.host.alias))
+        await pilot.handle_pilot(self.query, self.context, 123, 'bh' + self.host.alias)
+        self.session.quote.assert_not_awaited()
+        await pilot.handle_pilot(self.query, self.context, 123, 'bo' + self.host.alias + '_mts')
+        self.session.quote.assert_not_awaited()
+
+    async def test_offline_point_is_never_quoted(self):
+        self.session.adapter.choices.return_value = ([self.host], [(self.unit, False)])
+        await pilot.handle_pilot(self.query, self.context, 123, 'bq' + self.host.alias + '_' + unit_alias(self.unit))
+        self.session.quote.assert_not_awaited()
 
     async def test_confirmation_schedules_exactly_one_start(self):
-        await pilot.handle_pilot(self.query, self.context, 123, 'bs_start')
+        await pilot.handle_pilot(self.query, self.context, 123, 'bcvalid-quote')
         self.session.start.assert_not_awaited()
         self.assertEqual(len(self.tasks), 1)
         await self.tasks.pop()
-        self.session.start.assert_awaited_once()
+        self.session.start.assert_awaited_once_with(staff_id=5, client_id=123, chat_id=-99, ticket_id=7,
+                                                   expected_quote_id='valid-quote')
         self.assertIn('не прошла', self.message.reply_text.await_args.args[0])
 
     async def test_duplicate_confirmation_displays_saved_result_without_restart(self):
         evidence = ProbeEvidence('bscheker-tcp', pilot.TARGET_ID, 'МТС', 'pfo', 'failed', datetime.now(timezone.utc))
         self.session.start.side_effect = ProbeError('already confirmed')
         self.session.receipt.return_value = ProbeOutcome('job', 'done', evidence, reused=True)
-        await pilot.handle_pilot(self.query, self.context, 123, 'bs_start')
+        await pilot.handle_pilot(self.query, self.context, 123, 'bcvalid-quote')
         await self.tasks.pop()
-        self.session.receipt.assert_awaited_once()
+        self.session.receipt.assert_awaited_once_with(staff_id=5, client_id=123, chat_id=-99, ticket_id=7,
+                                                     expected_quote_id='valid-quote')
         self.assertIn('не прошла', self.message.reply_text.await_args.args[0])
         self.assertNotIn('не подтверждён', self.message.reply_text.await_args.args[0])
 
@@ -72,9 +97,22 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
         self.session.start.assert_not_awaited()
 
     async def test_receipt_lookup_does_not_start_a_paid_request(self):
-        await pilot.handle_pilot(self.query, self.context, 123, 'bs_result')
-        self.session.receipt.assert_awaited_once()
+        await pilot.handle_pilot(self.query, self.context, 123, 'brvalid-quote')
+        self.session.receipt.assert_awaited_once_with(staff_id=5, client_id=123, chat_id=-99, ticket_id=7,
+                                                     expected_quote_id='valid-quote')
         self.session.start.assert_not_awaited()
+
+    async def test_old_legacy_receipt_cannot_read_a_new_selection(self):
+        self.session.adapter.legacy_plans = {pilot.TARGET_ID: object()}
+        self.session.adapter.db = types.SimpleNamespace(tickets=types.SimpleNamespace(
+            find_one=Mock(return_value={'probe_session': {'target_id': 'new-selection', 'quote_id': 'other'}})))
+        await pilot.handle_pilot(self.query, self.context, 123, 'bs_result')
+        self.session.receipt.assert_not_awaited()
+
+    async def test_legacy_confirmation_without_quote_id_never_starts(self):
+        await pilot.handle_pilot(self.query, self.context, 123, 'bs_start')
+        self.session.start.assert_not_awaited()
+        self.assertEqual(self.tasks, [])
 
     def test_button_is_gated(self):
         markup = build_support_keyboard(123)
