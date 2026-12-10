@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ipaddress
 import re
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -59,8 +60,12 @@ def _target_string(target: Target) -> str:
 class BschekerPreview:
     def __init__(self, base_url: str, api_key: str, targets: dict[str, Target], units: list[Unit],
                  job_limit_kopeks: int, client: httpx.AsyncClient):
-        if not base_url or not api_key or type(job_limit_kopeks) is not int or job_limit_kopeks <= 0:
+        if not isinstance(base_url, str) or not api_key or type(job_limit_kopeks) is not int or job_limit_kopeks <= 0:
             raise ValueError('API and positive job limit are required')
+        parsed = urlsplit(base_url)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
+            raise ValueError('secure provider URL required')
         self._base = base_url.rstrip('/')
         self._headers = {'Authorization': 'Bearer ' + api_key}
         self._targets = dict(targets)
@@ -84,7 +89,8 @@ class BschekerPreview:
     async def quote(self, target_id: str, operator: str, region: str) -> Quote:
         unit, body = self.prepare(target_id, operator, region)
         try:
-            response = await self._client.post(self._base + '/probe/preview', headers=self._headers, json=body)
+            response = await self._client.post(self._base + '/probe/preview', headers=self._headers, json=body,
+                                               timeout=httpx.Timeout(15, connect=5), follow_redirects=False)
             response.raise_for_status()
             result = response.json()
         except (httpx.HTTPError, ValueError, TypeError) as exc:

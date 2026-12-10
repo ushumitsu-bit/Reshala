@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -70,7 +71,8 @@ class ProbeLedger:
     def reserve(self, *, account: str, fingerprint: str, request: str, target_id: str,
                 operator: str, region: str, amount: int, monthly_limit: int, now: float,
                 cache_ttl: int) -> tuple[dict, bool]:
-        month = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m')
+        # The owner's budget month is Moscow local time, not UTC.
+        month = datetime.fromtimestamp(now, ZoneInfo('Europe/Moscow')).strftime('%Y-%m')
         con = self._connect()
         try:
             con.execute('BEGIN IMMEDIATE')
@@ -134,7 +136,9 @@ class ProbeLedger:
             con.close()
 
     def finish(self, job_id: str, lease_id: str, now: float, verdict: str | None, actual: int | None) -> None:
-        state = 'done' if verdict in ('passed', 'failed') else 'unknown'
+        # A usable network result without a verifiable charge is not a settled
+        # job: keep its reservation across month boundaries until reconciled.
+        state = 'done' if verdict in ('passed', 'failed') and type(actual) is int and actual >= 0 else 'unknown'
         timestamp = datetime.fromtimestamp(now, timezone.utc).isoformat() if state == 'done' else None
         with closing(self._connect()) as con:
             # Keep the higher figure: a refund or unclear provider response does
@@ -173,9 +177,12 @@ class BschekerJobs:
         self.monthly_limit, self.enabled, self.cache_ttl, self.lease_seconds = monthly_limit_kopeks, enabled, cache_ttl, lease_seconds
         self.clock = clock
 
-    async def start(self, target_id: str, operator: str, region: str) -> ProbeOutcome:
+    async def start(self, target_id: str, operator: str, region: str, *,
+                    max_quote_kopeks: int | None = None) -> ProbeOutcome:
         if not self.enabled:
             return ProbeOutcome(None, 'disabled')
+        if max_quote_kopeks is not None and (type(max_quote_kopeks) is not int or max_quote_kopeks < 0):
+            raise ValueError('invalid approved quote')
         unit, body = self.preview.prepare(target_id, operator, region)
         request = json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
         fingerprint = hashlib.sha256(request.encode()).hexdigest()
@@ -185,6 +192,8 @@ class BschekerJobs:
         quote = await self.preview.quote(target_id, operator, region)
         if not quote.within_job_limit or quote.unit_id != unit.identifier:
             raise ProbeError('job budget exceeded')
+        if max_quote_kopeks is not None and quote.cost_kopeks > max_quote_kopeks:
+            raise ProbeError('price increased; new quote required')
         record, reused = self.ledger.reserve(account=self.account, fingerprint=fingerprint, request=request,
             target_id=target_id, operator=operator, region=region, amount=quote.cost_kopeks,
             monthly_limit=self.monthly_limit, now=self.clock(), cache_ttl=self.cache_ttl)
@@ -212,7 +221,9 @@ class BschekerJobs:
         verdict = None
         actual = None
         try:
-            response = await self.preview._client.post(self.preview._base + '/probe', headers=headers, json=body)
+            # Provider checks can take minutes; the lease is longer than this timeout.
+            response = await self.preview._client.post(self.preview._base + '/probe', headers=headers, json=body,
+                                                       timeout=httpx.Timeout(210, connect=5), follow_redirects=False)
             response.raise_for_status()
             payload = response.json()
             verdict = _verdict(payload, body)

@@ -50,6 +50,23 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.state, 'disabled')
         self.assertIsNone(result.job_id)
 
+    def test_provider_rejects_non_https_or_embedded_credentials(self):
+        for base in ('http://provider.invalid/v1', 'https://u:p@provider.invalid/v1',
+                     'https://provider.invalid/v1?token=bad', 'https://provider.invalid/v1#bad'):
+            with self.assertRaises(ValueError):
+                BschekerPreview(base, 'fake', {}, [], 100, None)
+
+    async def test_provider_timeouts_cover_slow_checks(self):
+        def handler(req):
+            timeout = req.extensions['timeout']
+            if req.url.path.endswith('/preview'):
+                self.assertEqual(timeout['read'], 15)
+                return httpx.Response(200, json={'cost_credits': 20})
+            self.assertEqual(timeout['read'], 210)
+            return httpx.Response(200, json=self.reply(req))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            self.assertEqual((await self.make_runner(client).start('a', 'MTS', 'Moscow')).state, 'done')
+
     async def test_timeout_keeps_reservation_and_retry_reuses_same_key_and_body(self):
         first = True
         def handler(req):
@@ -94,6 +111,22 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), 1)
             with self.assertRaises(ProbeError):
                 await jobs.start('b', 'MTS', 'Moscow')
+
+    async def test_price_increase_after_approval_never_runs_paid_probe(self):
+        def handler(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 21})
+            self.fail('paid request must not be sent')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaises(ProbeError):
+                await self.make_runner(client).start('a', 'MTS', 'Moscow', max_quote_kopeks=20)
+
+    def test_budget_month_uses_moscow_time(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc).timestamp()
+        row, _ = self.ledger.reserve(account='a', fingerprint='f', request='{}', target_id='x',
+            operator='MTS', region='Moscow', amount=20, monthly_limit=100, now=now, cache_ttl=1800)
+        self.assertEqual(row['budget_month'], '2027-01')
 
     async def test_cached_result_does_not_require_new_provider_preview(self):
         available = True
@@ -143,6 +176,22 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             result = await jobs.start('a', 'MTS', 'Moscow')
             self.assertTrue(result.cost_overrun)
             self.assertEqual(self.ledger.get(result.job_id)['amount'], 50)
+            with self.assertRaises(ProbeError):
+                await jobs.start('b', 'MTS', 'Moscow')
+
+    async def test_missing_actual_charge_keeps_reservation_unsettled(self):
+        def handler(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20})
+            result = self.reply(req)
+            del result['cost_credits']
+            return httpx.Response(200, json=result)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            jobs = self.make_runner(client, monthly=30)
+            result = await jobs.start('a', 'MTS', 'Moscow')
+            self.assertEqual(result.state, 'unknown')
+            self.assertEqual(self.ledger.get(result.job_id)['amount'], 20)
+            self.now += 35 * 24 * 60 * 60
             with self.assertRaises(ProbeError):
                 await jobs.start('b', 'MTS', 'Moscow')
 
