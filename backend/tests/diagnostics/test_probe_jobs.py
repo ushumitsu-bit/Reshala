@@ -61,7 +61,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             timeout = req.extensions['timeout']
             if req.url.path.endswith('/preview'):
                 self.assertEqual(timeout['read'], 15)
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.assertEqual(timeout['read'], 210)
             return httpx.Response(200, json=self.reply(req))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -72,7 +72,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         def handler(req):
             nonlocal first
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.calls.append((req.headers['Idempotency-Key'], req.content))
             if first:
                 first = False
@@ -99,7 +99,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_budget_and_cache_are_enforced(self):
         def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.calls.append(req)
             return httpx.Response(200, json=self.reply(req))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -115,7 +115,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_price_increase_after_approval_never_runs_paid_probe(self):
         def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 21})
+                return httpx.Response(200, json={'cost_credits': 21, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.fail('paid request must not be sent')
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with self.assertRaises(ProbeError):
@@ -135,7 +135,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             if req.url.path.endswith('/preview'):
                 if not available:
                     raise httpx.ReadTimeout('preview unavailable', request=req)
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             return httpx.Response(200, json=self.reply(req))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             jobs = self.make_runner(client)
@@ -150,7 +150,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         finish = asyncio.Event()
         async def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.calls.append(req)
             started.set()
             await finish.wait()
@@ -169,7 +169,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_cost_above_quote_is_reported_and_held_in_budget(self):
         def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             return httpx.Response(200, json=self.reply(req, amount=50))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             jobs = self.make_runner(client, monthly=40)
@@ -182,7 +182,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_actual_charge_keeps_reservation_unsettled(self):
         def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             result = self.reply(req)
             del result['cost_credits']
             return httpx.Response(200, json=result)
@@ -208,7 +208,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_request_is_never_sent(self):
         def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             raise httpx.ReadTimeout('simulated', request=req)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             jobs = self.make_runner(client)

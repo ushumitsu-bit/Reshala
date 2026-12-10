@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -142,7 +143,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         requests = []
         def handler(req):
             requests.append(req)
-            return httpx.Response(200, json={'cost_credits': 120})
+            return httpx.Response(200, json={'cost_credits': 120, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             result = await self.service(client).quote('host', 'МТС', 'Москва')
         self.assertEqual(result.cost_kopeks, 120)
@@ -163,14 +164,23 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_price_fails_closed_and_over_limit_is_marked(self):
         for value in (None, -1, True):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'cost_credits': value}))) as client:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'cost_credits': value, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']}))) as client:
                 with self.assertRaises(PreviewError):
                     await self.service(client).quote('host', 'МТС', 'Москва')
-        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'cost_credits': 1001}))) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'cost_credits': 1001, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']}))) as client:
             self.assertFalse((await self.service(client).quote('host', 'МТС', 'Москва')).within_job_limit)
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'cost_credits': 0, 'error': {'code': 'bad'}}))) as client:
             with self.assertRaises(PreviewError):
                 await self.service(client).quote('host', 'МТС', 'Москва')
+
+    async def test_preview_must_confirm_exactly_requested_unit_and_target(self):
+        for result in ({'cost_credits': 20},
+                       {'cost_credits': 20, 'n_targets': 2, 'selected_units': ['unit-1']},
+                       {'cost_credits': 20, 'n_targets': 1, 'selected_units': []},
+                       {'cost_credits': 20, 'n_targets': 1, 'selected_units': ['different-unit']}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=result))) as client:
+                with self.assertRaises(PreviewError):
+                    await self.service(client).quote('host', 'МТС', 'Москва')
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ from diagnostics.incident_context import ticket_context
 
 from utils.support_common import (
     build_support_header, format_bytes, format_user_context, get_topic_name, 
-    check_access, should_escalate, detect_subscription_link, esc,
+    check_access, should_escalate, detect_subscription_link, esc, confirmed_support_chat_id,
     TOPIC_OPEN, TOPIC_ESCALATED, TOPIC_SUSPICIOUS, TOPIC_CLOSED
 )
 from utils.db_config import get_db, get_settings, get_support_group_id
@@ -329,6 +329,9 @@ async def handle_client_message(update: Update, context: ContextTypes.DEFAULT_TY
                                 "ai_disabled": False,
                                 "created_at": datetime.now(timezone.utc), "is_removed": False,
                             }
+                            bound_chat = confirmed_support_chat_id(card_msg, support_group_id)
+                            if bound_chat is not None:
+                                ticket_doc['support_chat_id'] = bound_chat
                             try:
                                 db.tickets.insert_one(ticket_doc)
                             except DuplicateKeyError:

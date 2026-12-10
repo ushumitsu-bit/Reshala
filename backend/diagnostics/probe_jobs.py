@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -62,6 +63,18 @@ class ProbeLedger:
             columns = {row['name'] for row in con.execute('PRAGMA table_info(jobs)')}
             if columns != expected:
                 raise ProbeError('incompatible ledger schema; migration required')
+            con.execute('''CREATE TABLE IF NOT EXISTS job_bindings (
+                job_id TEXT NOT NULL, owner_hash TEXT NOT NULL,
+                PRIMARY KEY (job_id, owner_hash)
+            )''')
+            if {r['name'] for r in con.execute('PRAGMA table_info(job_bindings)')} != {'job_id', 'owner_hash'}:
+                raise ProbeError('incompatible binding schema; migration required')
+            con.execute('''CREATE TABLE IF NOT EXISTS job_receipts (
+                receipt_hash TEXT NOT NULL, owner_hash TEXT NOT NULL, job_id TEXT NOT NULL,
+                PRIMARY KEY (receipt_hash, owner_hash)
+            )''')
+            if {r['name'] for r in con.execute('PRAGMA table_info(job_receipts)')} != {'receipt_hash', 'owner_hash', 'job_id'}:
+                raise ProbeError('incompatible receipt schema; migration required')
 
     def _connect(self):
         con = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
@@ -70,7 +83,8 @@ class ProbeLedger:
 
     def reserve(self, *, account: str, fingerprint: str, request: str, target_id: str,
                 operator: str, region: str, amount: int, monthly_limit: int, now: float,
-                cache_ttl: int) -> tuple[dict, bool]:
+                cache_ttl: int, owner_hash: str | None = None,
+                receipt_hash: str | None = None) -> tuple[dict, bool]:
         # The owner's budget month is Moscow local time, not UTC.
         month = datetime.fromtimestamp(now, ZoneInfo('Europe/Moscow')).strftime('%Y-%m')
         con = self._connect()
@@ -80,6 +94,7 @@ class ProbeLedger:
                 AND (state!='done' OR created>=?) ORDER BY created DESC LIMIT 1''',
                 (account, fingerprint, now - cache_ttl)).fetchone()
             if existing:
+                self._bind(con, existing['job_id'], owner_hash, receipt_hash)
                 con.commit()
                 return dict(existing), True
             spent = con.execute("SELECT COALESCE(SUM(amount),0) FROM jobs WHERE account=? AND (budget_month=? OR state!='done')",
@@ -93,6 +108,7 @@ class ProbeLedger:
                 (ident, account, fingerprint, idem, request, target_id, operator, region,
                  amount, amount, month, 'reserved', now, now))
             record = con.execute('SELECT * FROM jobs WHERE job_id=?', (ident,)).fetchone()
+            self._bind(con, ident, owner_hash, receipt_hash)
             con.commit()
             return dict(record), False
         except Exception:
@@ -104,6 +120,48 @@ class ProbeLedger:
     def get(self, job_id: str) -> dict | None:
         with closing(self._connect()) as con:
             row = con.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _bind(con, job_id: str, owner_hash: str | None, receipt_hash: str | None) -> None:
+        if receipt_hash and not owner_hash:
+            raise ProbeError('receipt requires owner binding')
+        if owner_hash:
+            con.execute('INSERT OR IGNORE INTO job_bindings (job_id,owner_hash) VALUES (?,?)', (job_id, owner_hash))
+        if receipt_hash:
+            row = con.execute('SELECT job_id FROM job_receipts WHERE receipt_hash=? AND owner_hash=?',
+                              (receipt_hash, owner_hash)).fetchone()
+            if row and row['job_id'] != job_id:
+                raise ProbeError('receipt already belongs to another job')
+            con.execute('INSERT OR IGNORE INTO job_receipts (receipt_hash,owner_hash,job_id) VALUES (?,?,?)',
+                        (receipt_hash, owner_hash, job_id))
+
+    def bind_owner(self, account: str, job_id: str, owner_hash: str, receipt_hash: str | None = None) -> None:
+        con = self._connect()
+        try:
+            con.execute('BEGIN IMMEDIATE')
+            if not con.execute('SELECT 1 FROM jobs WHERE job_id=? AND account=?', (job_id, account)).fetchone():
+                raise ProbeError('job not found')
+            self._bind(con, job_id, owner_hash, receipt_hash)
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def owned_by(self, account: str, job_id: str, owner_hash: str) -> bool:
+        with closing(self._connect()) as con:
+            row = con.execute('''SELECT 1 FROM jobs j JOIN job_bindings b ON b.job_id=j.job_id
+                                 WHERE j.job_id=? AND j.account=? AND b.owner_hash=?''',
+                              (job_id, account, owner_hash)).fetchone()
+            return bool(row)
+
+    def receipt_job(self, account: str, receipt_hash: str, owner_hash: str) -> dict | None:
+        with closing(self._connect()) as con:
+            row = con.execute('''SELECT j.* FROM jobs j JOIN job_receipts r ON r.job_id=j.job_id
+                                 WHERE j.account=? AND r.receipt_hash=? AND r.owner_hash=?''',
+                              (account, receipt_hash, owner_hash)).fetchone()
             return dict(row) if row else None
 
     def reusable(self, account: str, fingerprint: str, now: float, cache_ttl: int) -> dict | None:
@@ -168,14 +226,22 @@ def _verdict(payload: object, body: dict) -> str | None:
 class BschekerJobs:
     def __init__(self, preview: BschekerPreview, ledger: ProbeLedger, account: str,
                  monthly_limit_kopeks: int, *, enabled: bool = False, cache_ttl: int = 1800,
-                 lease_seconds: int = 240, clock=time.time):
+                 lease_seconds: int = 240, clock=time.time, owner_hash: str | None = None,
+                 receipt_hash: str | None = None):
         if not account or type(monthly_limit_kopeks) is not int or monthly_limit_kopeks <= 0 or type(enabled) is not bool:
             raise ValueError('account and positive monthly limit required')
         if not 60 <= cache_ttl <= 3600 or not 30 <= lease_seconds <= 3600:
             raise ValueError('invalid cache or lease interval')
+        if owner_hash is not None and (not isinstance(owner_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', owner_hash)):
+            raise ValueError('invalid owner binding')
+        if receipt_hash is not None and (not owner_hash or not isinstance(receipt_hash, str)
+                                         or not re.fullmatch(r'[0-9a-f]{64}', receipt_hash)):
+            raise ValueError('invalid receipt binding')
         self.preview, self.ledger, self.account = preview, ledger, account
         self.monthly_limit, self.enabled, self.cache_ttl, self.lease_seconds = monthly_limit_kopeks, enabled, cache_ttl, lease_seconds
         self.clock = clock
+        self.owner_hash = owner_hash
+        self.receipt_hash = receipt_hash
 
     async def start(self, target_id: str, operator: str, region: str, *,
                     max_quote_kopeks: int | None = None) -> ProbeOutcome:
@@ -188,6 +254,8 @@ class BschekerJobs:
         fingerprint = hashlib.sha256(request.encode()).hexdigest()
         existing = self.ledger.reusable(self.account, fingerprint, self.clock(), self.cache_ttl)
         if existing:
+            if self.owner_hash:
+                self.ledger.bind_owner(self.account, existing['job_id'], self.owner_hash, self.receipt_hash)
             return self._outcome_for_case(existing, target_id, operator, region, True)
         quote = await self.preview.quote(target_id, operator, region)
         if not quote.within_job_limit or quote.unit_id != unit.identifier:
@@ -196,7 +264,8 @@ class BschekerJobs:
             raise ProbeError('price increased; new quote required')
         record, reused = self.ledger.reserve(account=self.account, fingerprint=fingerprint, request=request,
             target_id=target_id, operator=operator, region=region, amount=quote.cost_kopeks,
-            monthly_limit=self.monthly_limit, now=self.clock(), cache_ttl=self.cache_ttl)
+            monthly_limit=self.monthly_limit, now=self.clock(), cache_ttl=self.cache_ttl,
+            owner_hash=self.owner_hash, receipt_hash=self.receipt_hash)
         if reused:
             return self._outcome_for_case(record, target_id, operator, region, True)
         return await self.resume(record['job_id'])
@@ -210,6 +279,11 @@ class BschekerJobs:
             raise ProbeError('job not found')
         if record['state'] == 'done':
             return self._outcome(record, True)
+        # Do not assume the provider remembers an idempotency key indefinitely.
+        # Old or clock-inconsistent jobs stay reserved for manual reconciliation.
+        age = self.clock() - record['created']
+        if not 0 <= age <= 3600:
+            raise ProbeError('recovery window expired; manual reconciliation required')
         claimed = self.ledger.claim(job_id, self.account, self.clock(), self.lease_seconds)
         if claimed is None:
             return self._outcome(self.ledger.get(job_id), True)

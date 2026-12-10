@@ -51,6 +51,8 @@ class TicketService:
                     name=topic_name
                 )
                 ticket["topic_id"] = topic_id
+                if type(topic_id) is int and topic_id > 0 and isinstance(self.support_group_id, int) and not isinstance(self.support_group_id, bool):
+                    ticket["support_chat_id"] = int(self.support_group_id)
 
                 # 2. Send header
                 user_info = user_data.get("user", {}) if user_data else {}

@@ -14,7 +14,9 @@ class TicketProbeTests(unittest.IsolatedAsyncioTestCase):
         self.db = types.SimpleNamespace(tickets=types.SimpleNamespace(find_one=Mock(return_value={'history': history})))
         self.broker = types.SimpleNamespace(
             quote=AsyncMock(return_value=BrokerQuote('fake-quote', 'bridge', 'СЗФО', 20)),
-            start_quoted=AsyncMock(return_value=types.SimpleNamespace(state='done')))
+            start_quoted=AsyncMock(return_value=types.SimpleNamespace(state='done')),
+            receipt=AsyncMock(return_value=types.SimpleNamespace(state='unknown')),
+            resume=AsyncMock(return_value=types.SimpleNamespace(state='done')))
         self.catalog = [{'op_key': 'mts|szfo|on', 'operator': 'mts', 'region_code': 'szfo',
                          'dpi': 'on', 'probeable': True}]
         self.adapter = TicketProbe(project='devx', db=self.db, is_staff=lambda staff: staff == 5,
@@ -69,6 +71,16 @@ class TicketProbeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProbeError):
             await self.adapter.quote(**self.args, selected_target_id='bridge')
         self.broker.quote.assert_not_awaited()
+
+    async def test_recovery_rechecks_staff_and_active_chat_bound_ticket(self):
+        self.assertEqual((await self.adapter.receipt(**self.args, selected_target_id='bridge',
+                                                     quote_id='receipt')).state, 'unknown')
+        self.assertEqual((await self.adapter.resume(**self.args, selected_target_id='bridge',
+                                                    job_id='job')).state, 'done')
+        self.db.tickets.find_one.return_value = None
+        with self.assertRaises(ProbeError):
+            await self.adapter.resume(**self.args, selected_target_id='bridge', job_id='job')
+        self.broker.resume.assert_awaited_once()
 
 
 if __name__ == '__main__': unittest.main()

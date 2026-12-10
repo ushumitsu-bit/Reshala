@@ -45,9 +45,10 @@ class RemoteProbeBroker:
 
     async def _post(self, path: str, data: dict) -> dict:
         try:
+            total = {'/quote': 35, '/start': 255, '/resume': 235, '/receipt': 10}.get(path, 10)
             response = await self._client.post(self._base + path, headers=self._headers,
                                                json=data, follow_redirects=False,
-                                               timeout=httpx.Timeout(235 if path == '/start' else 20, connect=5))
+                                               timeout=httpx.Timeout(total, connect=5))
             response.raise_for_status()
             body = response.json()
             if not isinstance(body, dict):
@@ -86,6 +87,30 @@ class RemoteProbeBroker:
             del self._quotes[quote_id]
         plan = item[2]
         body = await self._post('/start', ids | {'quote_id': quote_id})
+        return self._outcome(body, plan)
+
+    async def resume(self, project: str, plan: ProbePlan, job_id: str, *, staff_id: int,
+                     client_id: int, chat_id: int, ticket_id: int) -> ProbeOutcome:
+        ids = self._identity(staff_id, client_id, chat_id, ticket_id)
+        if (project != self.project or plan.state != 'ready_for_quote' or not plan.unit or not plan.target_id
+                or not isinstance(job_id, str) or not 1 <= len(job_id) <= 128):
+            raise ProbeError('invalid recovery request')
+        body = await self._post('/resume', ids | {'job_id': job_id, 'target_id': plan.target_id,
+                                                   'unit_id': plan.unit.identifier})
+        return self._outcome(body, plan)
+
+    async def receipt(self, project: str, plan: ProbePlan, quote_id: str, *, staff_id: int,
+                      client_id: int, chat_id: int, ticket_id: int) -> ProbeOutcome:
+        ids = self._identity(staff_id, client_id, chat_id, ticket_id)
+        if (project != self.project or plan.state != 'ready_for_quote' or not plan.unit or not plan.target_id
+                or not isinstance(quote_id, str) or not quote_id.isascii() or not 1 <= len(quote_id) <= 128):
+            raise ProbeError('invalid receipt request')
+        body = await self._post('/receipt', ids | {'quote_id': quote_id, 'target_id': plan.target_id,
+                                                    'unit_id': plan.unit.identifier})
+        return self._outcome(body, plan)
+
+    @staticmethod
+    def _outcome(body: dict, plan: ProbePlan) -> ProbeOutcome:
         state = body.get('state')
         if state not in ('done', 'unknown', 'inflight', 'reserved'):
             raise ProbeError('invalid broker outcome')

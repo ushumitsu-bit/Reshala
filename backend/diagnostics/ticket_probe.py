@@ -60,3 +60,21 @@ class TicketProbe:
         self._active_ticket(staff_id, client_id, chat_id, ticket_id)
         return await self.broker.start_quoted(self.project, quote_id, staff_id=staff_id, client_id=client_id,
                                               chat_id=chat_id, ticket_id=ticket_id)
+
+    async def resume(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int,
+                     selected_target_id: str | None, job_id: str) -> ProbeOutcome:
+        ticket = self._active_ticket(staff_id, client_id, chat_id, ticket_id)
+        plan = plan_probe(ticket.get('history'), selected_target_id, self.targets, self.catalog)
+        if plan.state != 'ready_for_quote':
+            raise ProbeError('trusted target and available unit required')
+        return await self.broker.resume(self.project, plan, job_id, staff_id=staff_id, client_id=client_id,
+                                        chat_id=chat_id, ticket_id=ticket_id)
+
+    async def receipt(self, *, staff_id: int, client_id: int, chat_id: int, ticket_id: int,
+                      selected_target_id: str | None, quote_id: str) -> ProbeOutcome:
+        ticket = self._active_ticket(staff_id, client_id, chat_id, ticket_id)
+        plan = plan_probe(ticket.get('history'), selected_target_id, self.targets, self.catalog)
+        if plan.state != 'ready_for_quote':
+            raise ProbeError('trusted target and available unit required')
+        return await self.broker.receipt(self.project, plan, quote_id, staff_id=staff_id, client_id=client_id,
+                                         chat_id=chat_id, ticket_id=ticket_id)

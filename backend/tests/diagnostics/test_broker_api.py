@@ -11,6 +11,9 @@ from diagnostics.probe_jobs import ProbeLedger
 from diagnostics.shared_probe_broker import SharedProbeBroker
 
 
+async def online(unit): return True
+
+
 class BrokerApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -25,7 +28,7 @@ class BrokerApiTests(unittest.IsolatedAsyncioTestCase):
     def provider(self, req):
         body = json.loads(req.content)
         if req.url.path.endswith('/preview'):
-            return httpx.Response(200, json={'cost_credits': 20})
+            return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
         self.calls.append(req)
         return httpx.Response(200, json={'cost_credits': 20, 'by_target': {
             body['targets'][0]: {'by_operator': {body['operators'][0]: {'ok': True, 'tcp': {'ok': True}}}}}})
@@ -35,7 +38,8 @@ class BrokerApiTests(unittest.IsolatedAsyncioTestCase):
             ledger=ProbeLedger(Path(self.dir.name) / 'budget.sqlite'),
             targets={'devx': {'entry': Target('edge.example.com', 443)},
                      'saccess': {'entry': Target('saccess.example.com', 443)}},
-            allowed_units={self.unit}, monthly_limit_kopeks=50000, per_job_limit_kopeks=1000, enabled=enabled)
+            allowed_units={self.unit}, monthly_limit_kopeks=50000, per_job_limit_kopeks=1000,
+            binding_key=b'k' * 32, enabled=enabled, unit_verifier=online)
         return create_probe_app(broker, project_tokens={'devx': self.token, 'saccess': self.other_token},
                                 units={self.unit.identifier: self.unit})
 

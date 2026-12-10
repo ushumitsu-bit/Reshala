@@ -27,7 +27,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     'userTraffic': {'usedTrafficBytes': 10}}]}})
             self.assertEqual(req.url.host, 'probe.invalid')
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': 20})
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             body = json.loads(req.content)
             return httpx.Response(200, json={'cost_credits': 20, 'by_target': {
                 body['targets'][0]: {'by_operator': {body['operators'][0]: {

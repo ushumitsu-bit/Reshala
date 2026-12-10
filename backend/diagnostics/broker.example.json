@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "provider_url": "https://bsbord.com/v1",
+  "provider_key_file": "/run/probe-secrets/provider-key",
+  "binding_key_file": "/run/probe-secrets/binding-key-hex",
+  "data_dir": "/var/lib/reshala-probe",
+  "monthly_limit_kopeks": 50000,
+  "per_job_limit_kopeks": 1000,
+  "port": 18123,
+  "projects": {
+    "devx": {
+      "token_file": "/run/probe-secrets/devx-token",
+      "targets": {"example_entry": {"address": "edge.example.com", "port": 443}}
+    },
+    "saccess": {
+      "token_file": "/run/probe-secrets/saccess-token",
+      "targets": {"example_entry": {"address": "saccess.example.com", "port": 443}}
+    }
+  },
+  "units": [{"identifier": "mts|szfo|on", "operator": "МТС", "region": "szfo"}]
+}

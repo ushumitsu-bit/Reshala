@@ -136,6 +136,12 @@ def get_support_chat_ids(support_group_id):
             ids.append(full_id)
     return ids
 
+
+def confirmed_support_chat_id(message, support_group_id):
+    """Use Telegram's returned chat ID only when it matches configured support."""
+    chat_id = getattr(getattr(message, 'chat', None), 'id', None)
+    return chat_id if type(chat_id) is int and chat_id in get_support_chat_ids(support_group_id) else None
+
 def format_bytes(b):
     """Форматирование байтов в читаемый вид"""
     n = float(b or 0)

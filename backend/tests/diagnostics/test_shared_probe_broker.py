@@ -12,6 +12,9 @@ from diagnostics.probe_plan import ProbePlan
 from diagnostics.shared_probe_broker import SharedProbeBroker
 
 
+async def online(unit): return True
+
+
 class BrokerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -27,13 +30,13 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         return SharedProbeBroker(client=client, api_url='https://provider.invalid/v1', api_key='fake-key',
             ledger=self.ledger, targets={'devx': {'entry': Target('devx.example.com', 443)},
                 'saccess': {'entry': Target('saccess.example.com', 443)}},
-            allowed_units={self.unit}, monthly_limit_kopeks=monthly, per_job_limit_kopeks=50000,
-            enabled=enabled, clock=lambda: self.now)
+            allowed_units={self.unit}, monthly_limit_kopeks=monthly, per_job_limit_kopeks=50000, binding_key=b'k' * 32,
+            enabled=enabled, clock=lambda: self.now, unit_verifier=online)
 
     def handler(self, req):
         body = json.loads(req.content)
         if req.url.path.endswith('/preview'):
-            return httpx.Response(200, json={'cost_credits': self.price})
+            return httpx.Response(200, json={'cost_credits': self.price, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
         self.calls.append(req)
         return httpx.Response(200, json={'cost_credits': self.price,
             'by_target': {body['targets'][0]: {'by_operator': {body['operators'][0]: {
@@ -43,6 +46,25 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         def unexpected(req): self.fail('unexpected network')
         async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
             with self.assertRaises(ProbeError): await self.broker(client, enabled=False).quote('devx', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+
+    async def test_unit_that_goes_offline_between_quote_and_start_never_runs(self):
+        available = [True]
+        async def verifier(unit): return available[0]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+            broker = self.broker(client)
+            broker._unit_verifier = verifier
+            quote = await broker.quote('devx', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+            available[0] = False
+            with self.assertRaises(ProbeError):
+                await broker.start_quoted('devx', quote.quote_id, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+        self.assertEqual(len(self.calls), 0)
+
+    async def test_enabled_broker_requires_live_unit_verifier(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+            with self.assertRaises(ValueError):
+                SharedProbeBroker(client=client, api_url='https://provider.invalid/v1', api_key='fake-key',
+                    ledger=self.ledger, targets={'devx': {}}, allowed_units={self.unit}, monthly_limit_kopeks=50000,
+                    per_job_limit_kopeks=1000, binding_key=b'k' * 32, enabled=True)
 
     async def test_shared_budget_across_two_projects(self):
         self.price = 40000
@@ -93,7 +115,7 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
 
         async def handler(req):
             if req.url.path.endswith('/preview'):
-                return httpx.Response(200, json={'cost_credits': self.price})
+                return httpx.Response(200, json={'cost_credits': self.price, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
             self.calls.append(req)
             paid_started.set()
             await release.wait()
@@ -129,6 +151,92 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             quote2 = await second.quote('saccess', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
             with self.assertRaises(ProbeError): await second.start_quoted('saccess', quote2.quote_id, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
         self.assertEqual(len(self.calls), 1)
+
+    async def test_recovery_after_restart_uses_same_key_and_ticket_binding(self):
+        attempts = []
+
+        def handler(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
+            attempts.append((req.headers['Idempotency-Key'], req.content))
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout('simulated', request=req)
+            return self.handler(req)
+
+        ids = {'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            broker = self.broker(client)
+            quote = await broker.quote('devx', self.plan, **ids)
+            pending = await broker.start_quoted('devx', quote.quote_id, **ids)
+            self.assertEqual(pending.state, 'unknown')
+            self.now += 61
+            restarted = self.broker(client)
+            for other_ids in (ids | {'staff_id': 6}, ids | {'ticket_id': 8}, ids | {'chat_id': -100}):
+                with self.assertRaises(ProbeError):
+                    await restarted.resume('devx', self.plan, pending.job_id, **other_ids)
+            with self.assertRaises(ProbeError):
+                await restarted.resume('saccess', self.plan, pending.job_id, **ids)
+            self.assertEqual(len(attempts), 1)
+            done = await restarted.resume('devx', self.plan, pending.job_id, **ids)
+            self.assertEqual(done.state, 'done')
+            self.assertEqual(attempts[0], attempts[1])
+        self.assertNotIn(b'fake-key', Path(self.ledger.path).read_bytes())
+        self.assertNotIn(b'kkkkkkkkkkkkkkkk', Path(self.ledger.path).read_bytes())
+
+    async def test_recovery_refuses_a_changed_configured_target(self):
+        def timeout(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
+            raise httpx.ReadTimeout('simulated', request=req)
+        ids = {'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            broker = self.broker(client)
+            quote = await broker.quote('devx', self.plan, **ids)
+            pending = await broker.start_quoted('devx', quote.quote_id, **ids)
+            broker.targets['devx']['entry'] = Target('changed.example.com', 443)
+            self.now += 61
+            with self.assertRaises(ProbeError):
+                await broker.resume('devx', self.plan, pending.job_id, **ids)
+
+    async def test_old_unknown_job_is_never_replayed_automatically(self):
+        attempts = []
+        def timeout(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
+            attempts.append(req)
+            raise httpx.ReadTimeout('simulated', request=req)
+        ids = {'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            broker = self.broker(client)
+            quote = await broker.quote('devx', self.plan, **ids)
+            pending = await broker.start_quoted('devx', quote.quote_id, **ids)
+            self.now += 3601
+            with self.assertRaises(ProbeError):
+                await broker.resume('devx', self.plan, pending.job_id, **ids)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.ledger.get(pending.job_id)['state'], 'unknown')
+
+    async def test_lost_start_response_can_find_bound_job_without_provider_call(self):
+        attempts = []
+        def timeout(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
+            attempts.append(req)
+            raise httpx.ReadTimeout('simulated', request=req)
+        ids = {'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            broker = self.broker(client)
+            quote = await broker.quote('devx', self.plan, **ids)
+            # The caller may lose this return value after the provider request.
+            pending = await broker.start_quoted('devx', quote.quote_id, **ids)
+            restarted = self.broker(client)
+            with self.assertRaises(ProbeError):
+                await restarted.receipt('devx', self.plan, quote.quote_id, **(ids | {'client_id': 124}))
+            found = await restarted.receipt('devx', self.plan, quote.quote_id, **ids)
+            self.assertEqual(found.job_id, pending.job_id)
+            self.assertEqual(found.state, 'unknown')
+            self.assertEqual(len(attempts), 1)
+        self.assertNotIn(quote.quote_id.encode(), Path(self.ledger.path).read_bytes())
 
 
 if __name__ == '__main__': unittest.main()

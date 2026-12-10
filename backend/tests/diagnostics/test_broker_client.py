@@ -16,6 +16,9 @@ from diagnostics.shared_probe_broker import SharedProbeBroker
 from diagnostics.ticket_probe import TicketProbe
 
 
+async def online(unit): return True
+
+
 class BrokerClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -28,7 +31,7 @@ class BrokerClientTests(unittest.IsolatedAsyncioTestCase):
     def provider(self, req):
         body = json.loads(req.content)
         if req.url.path.endswith('/preview'):
-            return httpx.Response(200, json={'cost_credits': 20})
+            return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
         self.calls.append(req)
         return httpx.Response(200, json={'cost_credits': 20, 'by_target': {
             body['targets'][0]: {'by_operator': {body['operators'][0]: {'ok': True, 'tcp': {'ok': True}}}}}})
@@ -44,7 +47,8 @@ class BrokerClientTests(unittest.IsolatedAsyncioTestCase):
             shared = SharedProbeBroker(client=provider, api_url='https://provider.invalid/v1', api_key='fake-key',
                 ledger=ProbeLedger(Path(self.dir.name) / 'budget.sqlite'),
                 targets={'devx': {'entry': Target('edge.example.com', 443)}}, allowed_units={self.unit},
-                monthly_limit_kopeks=50000, per_job_limit_kopeks=1000, enabled=True)
+                monthly_limit_kopeks=50000, per_job_limit_kopeks=1000, binding_key=b'k' * 32,
+                enabled=True, unit_verifier=online)
             app = create_probe_app(shared, project_tokens={'devx': self.token}, units={self.unit.identifier: self.unit})
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('127.0.0.1', 1234))) as http:
                 remote = RemoteProbeBroker(project='devx', token=self.token,
@@ -79,6 +83,62 @@ class BrokerClientTests(unittest.IsolatedAsyncioTestCase):
                                        base_url='http://127.0.0.1:8123', client=client)
             with self.assertRaises(ProbeError):
                 await broker.quote('devx', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+
+    async def test_recovery_after_restart_through_authenticated_boundary(self):
+        attempts = []
+        now = [1800000000.0]
+        ledger = ProbeLedger(Path(self.dir.name) / 'restart.sqlite')
+
+        def provider(req):
+            if req.url.path.endswith('/preview'):
+                return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1, 'selected_units': json.loads(req.content)['operators']})
+            attempts.append((req.headers['Idempotency-Key'], req.content))
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout('simulated', request=req)
+            return self.provider(req)
+
+        def app(client):
+            broker = SharedProbeBroker(client=client, api_url='https://provider.invalid/v1', api_key='fake-key',
+                ledger=ledger, targets={'devx': {'entry': Target('edge.example.com', 443)}},
+                allowed_units={self.unit}, monthly_limit_kopeks=50000, per_job_limit_kopeks=1000,
+                binding_key=b'k' * 32, enabled=True, clock=lambda: now[0], unit_verifier=online)
+            return create_probe_app(broker, project_tokens={'devx': self.token}, units={self.unit.identifier: self.unit})
+
+        class DropStartResponse(httpx.AsyncBaseTransport):
+            def __init__(self, application):
+                self.inner = httpx.ASGITransport(app=application, client=('127.0.0.1', 1234))
+
+            async def handle_async_request(self, request):
+                result = await self.inner.handle_async_request(request)
+                if request.url.path == '/start':
+                    await result.aclose()
+                    raise httpx.ReadTimeout('lost response', request=request)
+                return result
+
+            async def aclose(self):
+                await self.inner.aclose()
+
+        ids = {'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as gateway:
+            async with httpx.AsyncClient(transport=DropStartResponse(app(gateway))) as http:
+                remote = RemoteProbeBroker(project='devx', token=self.token,
+                                           base_url='http://127.0.0.1:8123', client=http)
+                quote = await remote.quote('devx', self.plan, **ids)
+                with self.assertRaises(ProbeError):
+                    await remote.start_quoted('devx', quote.quote_id, **ids)
+            now[0] += 61
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app(gateway), client=('127.0.0.1', 1234))) as http:
+                restarted = RemoteProbeBroker(project='devx', token=self.token,
+                                               base_url='http://127.0.0.1:8123', client=http)
+                with self.assertRaises(ProbeError):
+                    await restarted.receipt('devx', self.plan, quote.quote_id, **(ids | {'staff_id': 6}))
+                pending = await restarted.receipt('devx', self.plan, quote.quote_id, **ids)
+                self.assertEqual(pending.state, 'unknown')
+                recovered = await restarted.resume('devx', self.plan, pending.job_id, **ids)
+                self.assertEqual(recovered.state, 'done')
+                self.assertEqual(recovered.evidence.result, 'passed')
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
 
 
 if __name__ == '__main__': unittest.main()

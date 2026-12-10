@@ -97,6 +97,10 @@ class BschekerPreview:
             raise PreviewError('preview unavailable') from exc
         if not isinstance(result, dict) or result.get('error'):
             raise PreviewError('preview unavailable')
+        # A price alone does not prove that the requested unit survived the
+        # provider's live availability filtering.
+        if type(result.get('n_targets')) is not int or result['n_targets'] != 1 or result.get('selected_units') != [unit.identifier]:
+            raise PreviewError('requested unit or target unavailable')
         cost = result.get('cost_credits')
         if type(cost) is not int or cost < 0:
             raise PreviewError('price unknown')

@@ -21,6 +21,8 @@ from .shared_probe_broker import SharedProbeBroker
 
 _QUOTE_KEYS = {'staff_id', 'client_id', 'chat_id', 'ticket_id', 'target_id', 'unit_id'}
 _START_KEYS = {'staff_id', 'client_id', 'chat_id', 'ticket_id', 'quote_id'}
+_RESUME_KEYS = {'staff_id', 'client_id', 'chat_id', 'ticket_id', 'job_id', 'target_id', 'unit_id'}
+_RECEIPT_KEYS = {'staff_id', 'client_id', 'chat_id', 'ticket_id', 'quote_id', 'target_id', 'unit_id'}
 
 
 def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, str],
@@ -65,6 +67,16 @@ def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, 
     def ids(value: dict) -> dict:
         return {k: value[k] for k in ('staff_id', 'client_id', 'chat_id', 'ticket_id')}
 
+    def outcome(result) -> JSONResponse:
+        payload = {'state': result.state, 'job_id': result.job_id,
+                   'result': result.evidence.result if result.evidence else None,
+                   'checked_at': result.evidence.checked_at.isoformat() if result.evidence else None,
+                   'target_id': result.evidence.target_id if result.evidence else None,
+                   'operator': result.evidence.operator if result.evidence else None,
+                   'region': result.evidence.region if result.evidence else None,
+                   'reused': result.reused, 'cost_overrun': result.cost_overrun}
+        return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+
     @app.post('/quote')
     async def quote(request: Request):
         project = identity(request)
@@ -96,15 +108,44 @@ def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, 
             return reject(400, 'invalid_request')
         try:
             result = await broker.start_quoted(project, value['quote_id'], **ids(value))
-            payload = {'state': result.state, 'job_id': result.job_id,
-                       'result': result.evidence.result if result.evidence else None,
-                       'checked_at': result.evidence.checked_at.isoformat() if result.evidence else None,
-                       'target_id': result.evidence.target_id if result.evidence else None,
-                       'operator': result.evidence.operator if result.evidence else None,
-                       'region': result.evidence.region if result.evidence else None,
-                       'reused': result.reused, 'cost_overrun': result.cost_overrun}
-            return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+            return outcome(result)
         except (ProbeError, PreviewError, ValueError, httpx.HTTPError):
             return reject(409, 'start_unavailable')
+
+    @app.post('/resume')
+    async def resume(request: Request):
+        project = identity(request)
+        if project is None:
+            return reject(403, 'not_authorized')
+        value = await data(request, _RESUME_KEYS)
+        if value is None or any(not isinstance(value[k], str) or not 1 <= len(value[k]) <= 128
+                                for k in ('target_id', 'unit_id', 'job_id')):
+            return reject(400, 'invalid_request')
+        unit = permitted_units.get(value['unit_id'])
+        if unit is None:
+            return reject(403, 'unit_not_allowed')
+        plan = ProbePlan('ready_for_quote', value['target_id'], unit, district_label=unit.region)
+        try:
+            return outcome(await broker.resume(project, plan, value['job_id'], **ids(value)))
+        except (ProbeError, PreviewError, ValueError, httpx.HTTPError):
+            return reject(409, 'resume_unavailable')
+
+    @app.post('/receipt')
+    async def receipt(request: Request):
+        project = identity(request)
+        if project is None:
+            return reject(403, 'not_authorized')
+        value = await data(request, _RECEIPT_KEYS)
+        if value is None or any(not isinstance(value[k], str) or not 1 <= len(value[k]) <= 128
+                                for k in ('target_id', 'unit_id', 'quote_id')):
+            return reject(400, 'invalid_request')
+        unit = permitted_units.get(value['unit_id'])
+        if unit is None:
+            return reject(403, 'unit_not_allowed')
+        plan = ProbePlan('ready_for_quote', value['target_id'], unit, district_label=unit.region)
+        try:
+            return outcome(await broker.receipt(project, plan, value['quote_id'], **ids(value)))
+        except (ProbeError, PreviewError, ValueError, httpx.HTTPError):
+            return reject(409, 'receipt_unavailable_or_pending')
 
     return app
