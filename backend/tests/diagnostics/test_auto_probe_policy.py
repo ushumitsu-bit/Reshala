@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from diagnostics.auto_probe_policy import basic_facts, choose
+from diagnostics.auto_probe_policy import basic_facts, choose, resolve
 from diagnostics.bscheker_preview import Target, Unit
 from diagnostics.probe_selection import HostOption, host_alias
 
@@ -33,6 +33,33 @@ class AutoPolicyTests(unittest.TestCase):
     def test_russian_country_and_lte_aliases_are_unambiguous(self):
         result = choose(self.history('Германия ЛТЕ не работает на МТС в ПФО'), [self.germany], [(self.unit, True)])
         self.assertIsNotNone(result)
+
+    def test_reversed_lte_name_matches_only_one_non_negated_host(self):
+        result = choose(self.history('VPN плохо работает, пинг 5000 на МТС в ПФО. Happ LTE Германия'),
+                        [self.germany, self.poland], [(self.unit, True)])
+        self.assertEqual(result.host_name, self.germany.name)
+        for text in ['VPN не работает МТС ПФО LTE Германия и LTE Польша',
+                     'VPN не работает МТС ПФО не LTE Германия']:
+            self.assertIsNone(choose(self.history(text), [self.germany, self.poland], [(self.unit, True)]))
+
+    def test_unavailable_point_is_reported_without_selecting_or_guessing_host(self):
+        status, choice = resolve(self.history('VPN высокий пинг мостов LTE МТС в СПБ'),
+                                 [self.germany], [(self.unit, True)])
+        self.assertEqual((status, choice.operator, choice.district, choice.selection),
+                         ('point_unavailable', 'МТС', 'СЗФО', ''))
+
+    def test_customer_can_provide_the_lte_host_in_a_followup_message(self):
+        stamp = datetime.now(timezone.utc).isoformat()
+        history = [
+            {'role': 'client', 'content': 'VPN плохо работает через мобильный интернет МТС в СПБ высокий пинг 5000 мс через мосты LTE', 'timestamp': stamp},
+            {'role': 'client', 'content': 'happ lte эстония', 'timestamp': stamp},
+        ]
+        target = Target('ee.example.com', 443)
+        estonia = HostOption(host_alias('dddddddd-dddd-4ddd-8ddd-dddddddddddd', target), '🇪🇪 Эстония LTE 🔴', target)
+        point = Unit('mts|szfo|on', 'МТС', 'szfo')
+        result = choose(history, [estonia], [(point, True)])
+        self.assertEqual((result.host_name, result.district), (estonia.name, 'СЗФО'))
+        self.assertEqual(resolve(history, [estonia], [(self.unit, True)])[0], 'point_unavailable')
 
     def test_ambiguous_network_host_operator_region_or_unavailable_point_never_spends(self):
         for text in ['Germany LTE и Poland LTE не работают на МТС в ПФО',

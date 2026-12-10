@@ -52,6 +52,14 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_message.await_count, 1)
         self.assertIn('не подтверждён', self.bot.send_message.await_args.kwargs['text'])
 
+    async def test_unavailable_point_explains_no_check_or_diagnosis(self):
+        self.engine.run.return_value = ('point_unavailable', AutoChoice('', '', 'МТС', 'СЗФО'), None)
+        await runner._run(self.context, **self.ids)
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        text = self.bot.send_message.await_args.kwargs['text']
+        self.assertIn('МТС · СЗФО', text)
+        self.assertIn('не выполнялась', text)
+
     async def test_mismatched_evidence_is_never_delivered(self):
         bad = ProbeEvidence('bscheker-tcp', 'other-host', 'МТС', 'pfo', 'passed', datetime.now(timezone.utc))
         self.engine.run.return_value = ('done', self.choice, ProbeOutcome('job', 'done', bad))

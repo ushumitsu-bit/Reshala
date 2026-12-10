@@ -86,33 +86,48 @@ def _normalized(text):
     return ' '.join(_SYNONYMS.get(token, token) for token in tokens)
 
 
-def choose(history, hosts, units, *, now=None):
+def resolve(history, hosts, units, *, now=None):
     facts = basic_facts(history, now=now)
     if facts is None or not isinstance(hosts, list) or not isinstance(units, list):
-        return None
+        return 'insufficient', None
+    operator, region = facts
+    points = [unit for unit, available in units if available is True and unit.operator == operator
+              and unit.region == region and unit.operator in OPERATORS.values() and region in DISTRICTS]
+    if not points:
+        return 'point_unavailable', AutoChoice('', '', operator, DISTRICTS[region])
+    if len(points) != 1:
+        return 'insufficient', None
     messages = [_normalized(x) for x in _client_messages(history, now)]
     hits = []
     for host in hosts:
         if not isinstance(host, HostOption):
-            return None
+            return 'insufficient', None
         name = _normalized(host.name)
         if not name or len(name) < 3:
             continue
-        pattern = re.compile(r'(?<!\w)' + re.escape(name) + r'(?!\w)')
+        patterns = [re.compile(r'(?<!\w)' + re.escape(name) + r'(?!\w)')]
+        parts = name.split()
+        if len(parts) == 2 and parts[1] == 'lte' and parts[0] in {
+                'germany', 'poland', 'finland', 'estonia', 'netherlands'}:
+            patterns.append(re.compile(r'(?<!\w)lte\s+' + re.escape(parts[0]) + r'(?!\w)'))
         for index, message in enumerate(messages):
-            for match in pattern.finditer(message):
-                hits.append((host, index, match.start(), match.end()))
+            for pattern in patterns:
+                for match in pattern.finditer(message):
+                    prefix = message[max(0, match.start() - 15):match.start()]
+                    if re.search(r'(?:не|кроме|без)\s*$', prefix):
+                        return 'insufficient', None
+                    hits.append((host, index, match.start(), match.end()))
     # A specific longer label such as "Germany LTE" wins over the generic
     # "Germany" only when the shorter match is wholly inside that label.
     maximal = [hit for hit in hits if not any(other[1] == hit[1] and other[2] <= hit[2]
                and other[3] >= hit[3] and (other[3] - other[2]) > (hit[3] - hit[2]) for other in hits)]
     unique = {hit[0].alias: hit[0] for hit in maximal}
     if len(unique) != 1:
-        return None
+        return 'insufficient', None
     host = next(iter(unique.values()))
-    operator, region = facts
-    points = [unit for unit, available in units if available is True and unit.operator == operator
-              and unit.region == region and unit.operator in OPERATORS.values() and region in DISTRICTS]
-    if len(points) != 1:
-        return None
-    return AutoChoice(selection_id(host.alias, points[0]), host.name, operator, DISTRICTS[region])
+    return 'ready', AutoChoice(selection_id(host.alias, points[0]), host.name, operator, DISTRICTS[region])
+
+
+def choose(history, hosts, units, *, now=None):
+    status, choice = resolve(history, hosts, units, now=now)
+    return choice if status == 'ready' else None

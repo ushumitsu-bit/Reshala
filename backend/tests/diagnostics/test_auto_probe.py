@@ -106,6 +106,16 @@ class AutoProbeTests(unittest.IsolatedAsyncioTestCase):
         self.subscription_check.assert_not_awaited()
         self.broker.start_quoted.assert_awaited_once()
 
+    async def test_unavailable_point_is_not_charged_and_notice_is_rate_limited(self):
+        self.tickets.doc['history'] = [{'role': 'client', 'content': 'VPN высокий пинг мостов LTE МТС в СПБ',
+                                        'timestamp': self.now.isoformat()}]
+        state, choice, result = await self.engine.run(**self.ids)
+        self.assertEqual((state, choice.operator, choice.district, result),
+                         ('point_unavailable', 'МТС', 'СЗФО', None))
+        self.assertEqual((await self.engine.run(**self.ids))[0], 'notice_suppressed')
+        self.broker.quote.assert_not_awaited()
+        self.broker.start_quoted.assert_not_awaited()
+
     async def test_missing_or_changed_customer_facts_never_start_a_paid_job(self):
         self.tickets.doc['history'] = [{'role': 'client', 'content': 'VPN не работает', 'timestamp': self.now.isoformat()}]
         self.assertEqual((await self.engine.run(**self.ids))[0], 'insufficient')

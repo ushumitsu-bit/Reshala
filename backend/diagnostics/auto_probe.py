@@ -6,7 +6,7 @@ import uuid
 
 from pymongo import ReturnDocument
 
-from .auto_probe_policy import basic_facts, choose
+from .auto_probe_policy import basic_facts, choose, resolve
 from .probe_jobs import ProbeError, ProbeLimitError, ProbePreflightError
 from .probe_selection import DISTRICTS
 from .selection_probe import SelectionProbe
@@ -112,14 +112,21 @@ class AutoProbe:
             return 'subscription_unverified', None, None
         hosts, units = await self.adapter.choices(**ids)
         ticket = self.adapter._active_ticket(**ids)
-        choice = choose(ticket.get('history'), hosts, units, now=self.clock())
-        if choice is None:
-            return 'insufficient', None, None
         now = self.clock()
-        version = uuid.uuid4().hex
         base = {'client_id': client_id, 'support_chat_id': chat_id, 'topic_id': ticket_id,
                 'is_removed': {'$ne': True}, 'status': {'$nin': ['closed', 'escalated', 'suspicious']},
                 'ai_disabled': {'$ne': True}}
+        status, choice = resolve(ticket.get('history'), hosts, units, now=now)
+        if status == 'point_unavailable':
+            notice = self.adapter.db.tickets.find_one_and_update(base | {'$or': [
+                {'auto_probe_notice.next_at': {'$exists': False}},
+                {'auto_probe_notice.next_at': {'$lte': now}},
+            ]}, {'$set': {'auto_probe_notice': {'next_at': now + timedelta(hours=1)}}},
+                return_document=ReturnDocument.AFTER)
+            return ('point_unavailable' if notice else 'notice_suppressed'), choice, None
+        if status != 'ready' or choice is None:
+            return 'insufficient', None, None
+        version = uuid.uuid4().hex
         selector = base | {'$and': [
             {'$or': [{'auto_probe.next_at': {'$exists': False}}, {'auto_probe.next_at': {'$lte': now}}]},
             {'$or': [{'probe_session.started_at': {'$exists': False}},

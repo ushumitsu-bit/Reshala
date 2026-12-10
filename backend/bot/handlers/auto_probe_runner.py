@@ -57,7 +57,7 @@ async def _run(context, *, client_id, chat_id, ticket_id):
     except Exception as exc:
         logger.warning('Automatic probe unavailable: %s', type(exc).__name__)
         return
-    if state not in ('done', 'limit', 'unknown') or choice is None:
+    if state not in ('done', 'limit', 'unknown', 'point_unavailable') or choice is None:
         return
     base = {'client_id': client_id, 'support_chat_id': chat_id, 'topic_id': ticket_id,
             'is_removed': {'$ne': True}, 'status': {'$ne': 'closed'}}
@@ -75,6 +75,9 @@ async def _run(context, *, client_id, chat_id, ticket_id):
         text = (f'📡 Автоматическая проверка: {choice.host_name[:120]} — {verdict} по TCP '
                 f'с одной точки {choice.operator} · {choice.district}.{cached}\n'
                 'Это не проверяет VPN-туннель, конкретный город, пинг или устройство клиента.')
+    elif state == 'point_unavailable':
+        text = (f'📡 Автоматическая проверка недоступна: у сервиса проверок сейчас нет доступной точки '
+                f'{choice.operator} · {choice.district}. Проверка не выполнялась и причина сбоя не определена.')
     elif state == 'limit':
         text = '📡 Автоматическую сетевую проверку сейчас запустить нельзя: достигнут лимит или интервал. Нужна проверка специалистом.'
     else:
