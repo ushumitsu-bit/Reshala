@@ -78,6 +78,6 @@ def describe_probe(plan: ProbePlan, outcome: ProbeOutcome, *, now: datetime | No
     age = (now - e.checked_at).total_seconds()
     if not 0 <= age <= 1800:
         return 'Результат TCP-проверки устарел или имеет неверное время.'
-    verdict = 'доступен' if e.result == 'passed' else 'не ответил'
-    return (f'TCP-порт {verdict} с одной точки {plan.unit.operator} в округе {plan.district_label}. '
+    verdict = 'прошла' if e.result == 'passed' else 'не прошла'
+    return (f'TCP-проверка {verdict} с одной точки {plan.unit.operator} в округе {plan.district_label}. '
             'Это не проверка конкретного города, устройства клиента или VPN-туннеля.')

@@ -61,7 +61,7 @@ class ProbePlanTests(unittest.TestCase):
         for region, stamp in [('pfo', now), ('szfo', now - timedelta(minutes=31))]:
             evidence = ProbeEvidence('bscheker-tcp', 'bridge', 'МТС', region, 'passed', stamp)
             text = describe_probe(plan, ProbeOutcome('job', 'done', evidence), now=now)
-            self.assertNotIn('TCP-порт доступен', text)
+            self.assertNotIn('TCP-проверка прошла', text)
 
 
 if __name__ == '__main__': unittest.main()
