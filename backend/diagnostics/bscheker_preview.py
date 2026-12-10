@@ -1,0 +1,97 @@
+"""Prepare a single BSCHEKER TCP probe; never submit a paid job.
+
+Targets and modem identifiers must come from administrator-controlled project
+configuration, never from a message or the language model.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import ipaddress
+import re
+
+import httpx
+
+
+class PreviewError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Target:
+    address: str
+    port: int
+
+
+@dataclass(frozen=True)
+class Unit:
+    identifier: str
+    operator: str
+    region: str
+
+
+@dataclass(frozen=True)
+class Quote:
+    target_id: str
+    unit_id: str
+    cost_kopeks: int
+    within_job_limit: bool
+
+
+def _target_string(target: Target) -> str:
+    if type(target.port) is not int or not 1 <= target.port <= 65535:
+        raise PreviewError('invalid port')
+    address = target.address.strip().lower()
+    if not address or len(address) > 253 or any(c in address for c in ('/', '@', '?', '#', ':')):
+        raise PreviewError('invalid target')
+    try:
+        value = ipaddress.ip_address(address)
+    except ValueError:
+        if not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', address):
+            raise PreviewError('invalid domain') from None
+        if address.endswith(('.local', '.internal', '.localhost')):
+            raise PreviewError('non-public domain')
+    else:
+        if not value.is_global:
+            raise PreviewError('non-public IP')
+    return f'{address}:{target.port}'
+
+
+class BschekerPreview:
+    def __init__(self, base_url: str, api_key: str, targets: dict[str, Target], units: list[Unit],
+                 job_limit_kopeks: int, client: httpx.AsyncClient):
+        if not base_url or not api_key or type(job_limit_kopeks) is not int or job_limit_kopeks <= 0:
+            raise ValueError('API and positive job limit are required')
+        self._base = base_url.rstrip('/')
+        self._headers = {'Authorization': 'Bearer ' + api_key}
+        self._targets = dict(targets)
+        self._units = list(units)
+        self._limit = job_limit_kopeks
+        self._client = client
+
+    def prepare(self, target_id: str, operator: str, region: str) -> tuple[Unit, dict]:
+        target = self._targets.get(target_id)
+        if target is None:
+            raise PreviewError('target not configured')
+        matching = [u for u in self._units if u.operator.casefold() == operator.casefold()
+                    and u.region.casefold() == region.casefold()]
+        if len(matching) != 1 or not matching[0].identifier:
+            raise PreviewError('unit missing or ambiguous')
+        unit = matching[0]
+        body = {'targets': [_target_string(target)], 'operators': [unit.identifier],
+                'probes': {'icmp': False, 'tcp': True, 'sni': False}, 'dpi': 'on'}
+        return unit, body
+
+    async def quote(self, target_id: str, operator: str, region: str) -> Quote:
+        unit, body = self.prepare(target_id, operator, region)
+        try:
+            response = await self._client.post(self._base + '/probe/preview', headers=self._headers, json=body)
+            response.raise_for_status()
+            result = response.json()
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            raise PreviewError('preview unavailable') from exc
+        if not isinstance(result, dict) or result.get('error'):
+            raise PreviewError('preview unavailable')
+        cost = result.get('cost_credits')
+        if type(cost) is not int or cost < 0:
+            raise PreviewError('price unknown')
+        return Quote(target_id, unit.identifier, cost, cost <= self._limit)

@@ -6,6 +6,7 @@ from telegram.ext import ContextTypes
 from pymongo.errors import DuplicateKeyError
 from services.ai.manager import AIProviderManager
 from services.ai.context import build_system_prompt, build_knowledge_context
+from diagnostics.incident_context import ticket_context
 
 from utils.support_common import (
     build_support_header, format_bytes, format_user_context, get_topic_name, 
@@ -111,6 +112,15 @@ async def get_ai_reply(context, user_message: str, user_id: int, user_name: str 
     # тот же, что в тест-чате мини-аппа.
     kb_context = build_knowledge_context(db, user_message, limit=4)
     system_prompt = build_system_prompt(config, user_context=user_context, kb_context=kb_context)
+
+    # Only bounded, allowlisted facts from this user's active ticket are added.
+    # A lookup failure must never break ordinary support replies.
+    try:
+        incident = await ticket_context(db, user_id, context.user_data.get('topic_id'), config)
+        if incident:
+            system_prompt += '\n\n' + incident
+    except Exception:
+        logger.warning('Ticket incident context unavailable')
 
     history = get_conversation_history(context, user_id)
     messages = [{"role": "system", "content": system_prompt}]

@@ -52,6 +52,8 @@ def build_support_keyboard(client_id, user_info=None, balance_data=None, is_susp
     if nav_row2: rows.append(nav_row2)
     if nav_row3: rows.append(nav_row3)
     
+    rows.append([InlineKeyboardButton("🩺 Диагностика", callback_data=f"sup_act:{client_id}:diagnose")])
+
     # Действия если пользователь найден
     if user_info and user_info.get("id") is not None and not is_suspicious:
         status = user_info.get("status", "").upper()

@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -11,8 +12,11 @@ from utils.bedolaga_api import fetch_bedolaga_balance, fetch_bedolaga_transactio
 from utils.remnawave_api import remnawave_action
 from services.ticket_service import TicketService
 from bot.keyboards import build_support_keyboard
+from diagnostics import Case
+from diagnostics.support_adapter import diagnose_ticket
 
 logger = logging.getLogger(__name__)
+_diagnostic_last_run = {}
 
 async def handle_support_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработка ответов менеджеров в топике"""
@@ -290,6 +294,39 @@ async def support_action_callback(update: Update, context: ContextTypes.DEFAULT_
         await query.answer()
         return
     
+    if action == 'diagnose':
+        message = query.message
+        if client_id <= 0 or not message or message.chat.id not in get_support_chat_ids(get_support_group_id()) or not message.message_thread_id:
+            await query.answer('Доступно только в активном тикете поддержки.', show_alert=True)
+            return
+        db = get_db()
+        selector = {'client_id': client_id, 'topic_id': message.message_thread_id,
+                    'is_removed': {'$ne': True}, 'status': {'$ne': 'closed'}}
+        ticket = db.tickets.find_one(selector) if db is not None else None
+        if not ticket:
+            await query.answer('Активный тикет не найден.', show_alert=True)
+            return
+        now = time.monotonic()
+        for key, stamp in list(_diagnostic_last_run.items()):
+            if now - stamp >= 30:
+                _diagnostic_last_run.pop(key, None)
+        if client_id in _diagnostic_last_run or len(_diagnostic_last_run) >= 2048:
+            await query.answer('Повторите проверку через 30 секунд.', show_alert=True)
+            return
+        _diagnostic_last_run[client_id] = now
+        await query.answer('Проверяю данные панели...')
+        try:
+            result = await diagnose_ticket(get_settings(), Case(telegram_id=client_id))
+        except Exception:
+            logger.warning('Ticket diagnostics failed')
+            await message.reply_text('Не удалось выполнить диагностику. Повторите позже.')
+            return
+        # A ticket could have been closed while the read-only request ran.
+        if not db.tickets.find_one(selector):
+            return
+        await message.reply_text('🔎 Диагностика по данным панели\n\n' + result.public_text())
+        return
+
     # AI actions
     if action == "stop_ai":
         db = get_db()
