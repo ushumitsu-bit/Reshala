@@ -294,6 +294,11 @@ async def support_action_callback(update: Update, context: ContextTypes.DEFAULT_
         await query.answer()
         return
     
+    if action in ('bs_quote', 'bs_start', 'bs_result'):
+        from bot.handlers.bscheker_pilot import handle_pilot
+        await handle_pilot(query, context, client_id, action)
+        return
+
     if action == 'diagnose':
         message = query.message
         if client_id <= 0 or not message or message.chat.id not in get_support_chat_ids(get_support_group_id()) or not message.message_thread_id:
