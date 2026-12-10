@@ -93,13 +93,15 @@ class TicketProbeSession:
         ids = {'staff_id': staff_id, 'client_id': client_id, 'chat_id': chat_id, 'ticket_id': ticket_id}
         base = self._base(ids)
         ticket = self.adapter.db.tickets.find_one(base | {'probe_session.staff_id': staff_id,
-            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering']}})
+            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering', 'done']}})
         if not ticket or not isinstance(ticket.get('probe_session'), dict):
             raise ProbeError('unresolved probe not found')
         session = ticket['probe_session']
         if any(not isinstance(session.get(k), str) for k in ('version', 'target_id', 'quote_id')):
             raise ProbeError('invalid saved receipt')
         result = await self.adapter.receipt(**ids, selected_target_id=session['target_id'], quote_id=session['quote_id'])
+        if session.get('state') == 'done' and (result.state != 'done' or result.evidence is None):
+            raise ProbeError('saved completed result cannot be downgraded')
         state = ('done' if result.state == 'done' and result.evidence else
                  'recovering' if session.get('state') == 'recovering' else 'unknown')
         fields = {'probe_session.state': state,
@@ -108,7 +110,7 @@ class TicketProbeSession:
             fields['probe_session.result'] = result.evidence.result
             fields['probe_session.checked_at'] = result.evidence.checked_at
         updated = self.adapter.db.tickets.update_one(base | {'probe_session.version': session['version'],
-            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering']}}, {'$set': fields})
+            'probe_session.state': {'$in': ['starting', 'unknown', 'recovering', 'done']}}, {'$set': fields})
         if not updated.matched_count:
             raise ProbeError('ticket changed during receipt lookup')
         return result

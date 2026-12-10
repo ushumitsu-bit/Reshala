@@ -52,6 +52,16 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
         self.session.start.assert_awaited_once()
         self.assertIn('не прошла', self.message.reply_text.await_args.args[0])
 
+    async def test_duplicate_confirmation_displays_saved_result_without_restart(self):
+        evidence = ProbeEvidence('bscheker-tcp', pilot.TARGET_ID, 'МТС', 'pfo', 'failed', datetime.now(timezone.utc))
+        self.session.start.side_effect = ProbeError('already confirmed')
+        self.session.receipt.return_value = ProbeOutcome('job', 'done', evidence, reused=True)
+        await pilot.handle_pilot(self.query, self.context, 123, 'bs_start')
+        await self.tasks.pop()
+        self.session.receipt.assert_awaited_once()
+        self.assertIn('не прошла', self.message.reply_text.await_args.args[0])
+        self.assertNotIn('не подтверждён', self.message.reply_text.await_args.args[0])
+
     async def test_denies_wrong_chat_and_inactive_ticket(self):
         self.message.chat.id = -100
         await pilot.handle_pilot(self.query, self.context, 123, 'bs_quote')

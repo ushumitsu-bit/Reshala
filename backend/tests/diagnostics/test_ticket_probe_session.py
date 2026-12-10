@@ -93,6 +93,24 @@ class TicketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.broker.start_quoted.side_effect = paid
         self.assertEqual((await self.session.start(**self.ids)).state, 'done')
         with self.assertRaises(ProbeError): await self.session.start(**self.ids)
+
+    async def test_completed_receipt_is_readable_without_new_paid_request(self):
+        evidence = ProbeEvidence('bscheker-tcp', 'bridge', 'МТС', 'szfo', 'failed', self.now)
+        self.broker.start_quoted.return_value = ProbeOutcome('job', 'done', evidence)
+        self.broker.receipt.return_value = ProbeOutcome('job', 'done', evidence, reused=True)
+        await self.session.quote(**self.ids, selected_target_id='bridge')
+        await self.session.start(**self.ids)
+        self.assertEqual((await self.session.receipt(**self.ids)).evidence.result, 'failed')
+        self.broker.start_quoted.assert_awaited_once()
+        self.broker.receipt.assert_awaited_once()
+
+    async def test_completed_receipt_is_never_downgraded(self):
+        evidence = ProbeEvidence('bscheker-tcp', 'bridge', 'МТС', 'szfo', 'failed', self.now)
+        self.broker.start_quoted.return_value = ProbeOutcome('job', 'done', evidence)
+        await self.session.quote(**self.ids, selected_target_id='bridge')
+        await self.session.start(**self.ids)
+        with self.assertRaises(ProbeError): await self.session.receipt(**self.ids)
+        self.assertEqual(self.tickets.doc['probe_session']['state'], 'done')
         self.broker.start_quoted.assert_awaited_once()
 
     async def test_timeout_remains_unresolved_and_receipt_never_restarts(self):

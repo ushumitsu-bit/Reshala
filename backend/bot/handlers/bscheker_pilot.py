@@ -121,8 +121,17 @@ async def handle_pilot(query, context, client_id, action):
                 session.adapter._active_ticket(**ids)
                 await query.message.reply_text(_result_text(result),
                     reply_markup=None if result.state == 'done' else _recovery_markup(client_id))
-            except Exception:
-                logger.warning('BSCHEKER pilot start failed or outcome unknown')
+            except Exception as exc:
+                logger.warning('BSCHEKER pilot start failed or outcome unknown: %s', type(exc).__name__)
+                try:
+                    session.adapter._active_ticket(**ids)
+                    result = await session.receipt(**ids)
+                    if result.state == 'done' and result.evidence:
+                        session.adapter._active_ticket(**ids)
+                        await query.message.reply_text(_result_text(result))
+                        return
+                except Exception:
+                    pass
                 try:
                     session.adapter._active_ticket(**ids)
                     await query.message.reply_text('Результат не подтверждён. Не запускайте проверку повторно до сверки.',
