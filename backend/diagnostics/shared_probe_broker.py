@@ -32,6 +32,10 @@ class BrokerQuote:
 class SharedProbeBroker:
     """One instance / one ledger for every project sharing this account."""
 
+    DAILY_JOB_LIMIT = 5
+    MONTHLY_JOB_LIMIT = 100
+    TICKET_COOLDOWN = 6 * 60 * 60
+
     def __init__(self, *, client: httpx.AsyncClient, api_url: str, api_key: str,
                  ledger: ProbeLedger, targets: Mapping[str, Mapping[str, Target]],
                  allowed_units: set[Unit], monthly_limit_kopeks: int,
@@ -62,8 +66,12 @@ class SharedProbeBroker:
         data = json.dumps([project, staff_id, client_id, chat_id, ticket_id], separators=(',', ':')).encode()
         return hmac.new(self._binding_key, data, hashlib.sha256).hexdigest()
 
+    def _ticket_hash(self, project: str, client_id: int, chat_id: int, ticket_id: int) -> str:
+        data = json.dumps(['ticket', project, client_id, chat_id, ticket_id], separators=(',', ':')).encode()
+        return hmac.new(self._binding_key, data, hashlib.sha256).hexdigest()
+
     def _runner(self, project: str, plan: ProbePlan, owner_hash: str,
-                receipt_hash: str | None = None) -> BschekerJobs:
+                receipt_hash: str | None = None, ticket_hash: str | None = None) -> BschekerJobs:
         if not self.enabled:
             raise ProbeError('broker disabled')
         if (project not in self.targets or plan.state != 'ready_for_quote'
@@ -74,7 +82,10 @@ class SharedProbeBroker:
             {plan.target_id: self.targets[project][plan.target_id]}, [plan.unit], self.job_limit, self.client)
         # A stable server-owned account label ensures all projects use one budget.
         return BschekerJobs(preview, self.ledger, 'shared-bscheker', self.monthly_limit,
-                            enabled=True, clock=self.clock, owner_hash=owner_hash, receipt_hash=receipt_hash)
+                            enabled=True, clock=self.clock, owner_hash=owner_hash, receipt_hash=receipt_hash,
+                            ticket_hash=ticket_hash, daily_jobs=self.DAILY_JOB_LIMIT if ticket_hash else None,
+                            monthly_jobs=self.MONTHLY_JOB_LIMIT if ticket_hash else None,
+                            ticket_cooldown=self.TICKET_COOLDOWN if ticket_hash else None)
 
     async def quote(self, project: str, plan: ProbePlan, *, staff_id: int, client_id: int,
                     chat_id: int, ticket_id: int) -> BrokerQuote:
@@ -116,7 +127,8 @@ class SharedProbeBroker:
                 del self._quotes[quote_id]
             _, _, _, _, _, _, plan, amount = item
             owner = self._owner_hash(project, staff_id, client_id, chat_id, ticket_id)
-            runner = self._runner(project, plan, owner, hashlib.sha256(quote_id.encode()).hexdigest())
+            runner = self._runner(project, plan, owner, hashlib.sha256(quote_id.encode()).hexdigest(),
+                                  self._ticket_hash(project, client_id, chat_id, ticket_id))
             if (await self._unit_verifier(plan.unit)) is not True:
                 raise ProbeError('unit unavailable')
             remaining = 1.0 - (time.monotonic() - self._last_finished)

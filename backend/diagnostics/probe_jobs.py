@@ -28,6 +28,14 @@ class ProbeError(Exception):
     pass
 
 
+class ProbeLimitError(ProbeError):
+    """Rejected before creating a billable reservation."""
+
+
+class ProbePreflightError(ProbeError):
+    """A local check failed before the broker was asked to spend."""
+
+
 @dataclass(frozen=True)
 class ProbeOutcome:
     job_id: str | None
@@ -75,18 +83,47 @@ class ProbeLedger:
             )''')
             if {r['name'] for r in con.execute('PRAGMA table_info(job_receipts)')} != {'receipt_hash', 'owner_hash', 'job_id'}:
                 raise ProbeError('incompatible receipt schema; migration required')
+            con.execute('''CREATE TABLE IF NOT EXISTS job_tickets (
+                job_id TEXT PRIMARY KEY, ticket_hash TEXT NOT NULL
+            )''')
+            if {r['name'] for r in con.execute('PRAGMA table_info(job_tickets)')} != {'job_id', 'ticket_hash'}:
+                raise ProbeError('incompatible ticket binding schema; migration required')
+            con.execute('CREATE INDEX IF NOT EXISTS job_tickets_hash_idx ON job_tickets(ticket_hash)')
 
     def _connect(self):
         con = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         con.row_factory = sqlite3.Row
         return con
 
+    def usage(self, account: str, now: float) -> dict[str, int]:
+        local_now = datetime.fromtimestamp(now, ZoneInfo('Europe/Moscow'))
+        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        month = local_now.strftime('%Y-%m')
+        with closing(self._connect()) as con:
+            day = con.execute('SELECT COUNT(*) FROM jobs WHERE account=? AND created>=?',
+                              (account, day_start)).fetchone()[0]
+            month_count = con.execute('SELECT COUNT(*) FROM jobs WHERE account=? AND budget_month=?',
+                                      (account, month)).fetchone()[0]
+            amount = con.execute("SELECT COALESCE(SUM(amount),0) FROM jobs WHERE account=? AND (budget_month=? OR state!='done')",
+                                 (account, month)).fetchone()[0]
+        return {'daily_count': day, 'monthly_count': month_count, 'spent_kopeks': amount}
+
     def reserve(self, *, account: str, fingerprint: str, request: str, target_id: str,
                 operator: str, region: str, amount: int, monthly_limit: int, now: float,
                 cache_ttl: int, owner_hash: str | None = None,
-                receipt_hash: str | None = None) -> tuple[dict, bool]:
+                receipt_hash: str | None = None, ticket_hash: str | None = None,
+                daily_jobs: int | None = None, monthly_jobs: int | None = None,
+                ticket_cooldown: int | None = None) -> tuple[dict, bool]:
         # The owner's budget month is Moscow local time, not UTC.
-        month = datetime.fromtimestamp(now, ZoneInfo('Europe/Moscow')).strftime('%Y-%m')
+        local_now = datetime.fromtimestamp(now, ZoneInfo('Europe/Moscow'))
+        month = local_now.strftime('%Y-%m')
+        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        if any(value is not None and (type(value) is not int or value <= 0)
+               for value in (daily_jobs, monthly_jobs, ticket_cooldown)):
+            raise ProbeError('invalid count or cooldown limit')
+        if ticket_cooldown is not None and (not isinstance(ticket_hash, str)
+                                             or not re.fullmatch(r'[0-9a-f]{64}', ticket_hash)):
+            raise ProbeError('ticket binding required')
         con = self._connect()
         try:
             con.execute('BEGIN IMMEDIATE')
@@ -97,10 +134,26 @@ class ProbeLedger:
                 self._bind(con, existing['job_id'], owner_hash, receipt_hash)
                 con.commit()
                 return dict(existing), True
+            if daily_jobs is not None:
+                count = con.execute('SELECT COUNT(*) FROM jobs WHERE account=? AND created>=?',
+                                    (account, day_start)).fetchone()[0]
+                if count >= daily_jobs:
+                    raise ProbeLimitError('daily job count reached')
+            if monthly_jobs is not None:
+                count = con.execute('SELECT COUNT(*) FROM jobs WHERE account=? AND budget_month=?',
+                                    (account, month)).fetchone()[0]
+                if count >= monthly_jobs:
+                    raise ProbeLimitError('monthly job count reached')
+            if ticket_cooldown is not None:
+                recent = con.execute('''SELECT 1 FROM job_tickets t JOIN jobs j ON j.job_id=t.job_id
+                    WHERE j.account=? AND t.ticket_hash=? AND j.created>? LIMIT 1''',
+                    (account, ticket_hash, now - ticket_cooldown)).fetchone()
+                if recent:
+                    raise ProbeLimitError('ticket cooldown active')
             spent = con.execute("SELECT COALESCE(SUM(amount),0) FROM jobs WHERE account=? AND (budget_month=? OR state!='done')",
                                 (account, month)).fetchone()[0]
             if spent + amount > monthly_limit:
-                raise ProbeError('monthly budget reached')
+                raise ProbeLimitError('monthly budget reached')
             ident, idem = str(uuid.uuid4()), str(uuid.uuid4())
             con.execute('''INSERT INTO jobs (job_id,account,fingerprint,idempotency_key,request,target_id,
                 operator,region,amount,estimated,budget_month,state,created,updated)
@@ -109,6 +162,8 @@ class ProbeLedger:
                  amount, amount, month, 'reserved', now, now))
             record = con.execute('SELECT * FROM jobs WHERE job_id=?', (ident,)).fetchone()
             self._bind(con, ident, owner_hash, receipt_hash)
+            if ticket_hash:
+                con.execute('INSERT INTO job_tickets (job_id,ticket_hash) VALUES (?,?)', (ident, ticket_hash))
             con.commit()
             return dict(record), False
         except Exception:
@@ -227,7 +282,9 @@ class BschekerJobs:
     def __init__(self, preview: BschekerPreview, ledger: ProbeLedger, account: str,
                  monthly_limit_kopeks: int, *, enabled: bool = False, cache_ttl: int = 1800,
                  lease_seconds: int = 240, clock=time.time, owner_hash: str | None = None,
-                 receipt_hash: str | None = None):
+                 receipt_hash: str | None = None, ticket_hash: str | None = None,
+                 daily_jobs: int | None = None, monthly_jobs: int | None = None,
+                 ticket_cooldown: int | None = None):
         if not account or type(monthly_limit_kopeks) is not int or monthly_limit_kopeks <= 0 or type(enabled) is not bool:
             raise ValueError('account and positive monthly limit required')
         if not 60 <= cache_ttl <= 3600 or not 30 <= lease_seconds <= 3600:
@@ -242,6 +299,8 @@ class BschekerJobs:
         self.clock = clock
         self.owner_hash = owner_hash
         self.receipt_hash = receipt_hash
+        self.ticket_hash, self.daily_jobs, self.monthly_jobs = ticket_hash, daily_jobs, monthly_jobs
+        self.ticket_cooldown = ticket_cooldown
 
     async def start(self, target_id: str, operator: str, region: str, *,
                     max_quote_kopeks: int | None = None) -> ProbeOutcome:
@@ -265,7 +324,8 @@ class BschekerJobs:
         record, reused = self.ledger.reserve(account=self.account, fingerprint=fingerprint, request=request,
             target_id=target_id, operator=operator, region=region, amount=quote.cost_kopeks,
             monthly_limit=self.monthly_limit, now=self.clock(), cache_ttl=self.cache_ttl,
-            owner_hash=self.owner_hash, receipt_hash=self.receipt_hash)
+            owner_hash=self.owner_hash, receipt_hash=self.receipt_hash, ticket_hash=self.ticket_hash,
+            daily_jobs=self.daily_jobs, monthly_jobs=self.monthly_jobs, ticket_cooldown=self.ticket_cooldown)
         if reused:
             return self._outcome_for_case(record, target_id, operator, region, True)
         return await self.resume(record['job_id'])

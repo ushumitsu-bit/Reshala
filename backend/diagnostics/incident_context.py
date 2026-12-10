@@ -2,18 +2,24 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import re
 import time
 
 from .core import Case
 from .support_adapter import diagnose_ticket
+from .probe_selection import DISTRICTS, OPERATORS
 
 _LIMIT = asyncio.Semaphore(2)
 _CACHE = {}
 _TTL = 120
 
-_ISSUE = re.compile(r'не\s+(?:работа\w*|подключ\w*|открыва\w*|груз\w*|загружа\w*|заход\w*)|ошибк\w*|проблем\w*|обрыв\w*|не\s+могу', re.I)
-_CONNECTION = re.compile(r'vpn|впн|подключ\w*|соединен\w*|конфиг\w*|сервер\w*|интернет\w*|сети|сеть|wi[ -]?fi|вайф\w*|мобильн\w*|lte|[345]g|оператор\w*|инстаграм\w*|instagram|threads|тредс', re.I)
+_ISSUE = re.compile(r'не\s+(?:работа\w*|подключ\w*|открыва\w*|груз\w*|загружа\w*|заход\w*)|'
+                    r'ошибк\w*|проблем\w*|обрыв\w*|не\s+могу|(?:высок\w*|больш\w*)\s+пинг\w*|'
+                    r'пинг\w*\s*(?:высок\w*|\d{3,5})|медленн\w*|тормоз\w*', re.I)
+_CONNECTION = re.compile(r'vpn|впн|подключ\w*|соединен\w*|конфиг\w*|сервер\w*|хост\w*|мост\w*|'
+                         r'интернет\w*|сети|сеть|wi[ -]?fi|вайф\w*|мобильн\w*|lte|[345]g|'
+                         r'оператор\w*|инстаграм\w*|instagram|threads|тредс', re.I)
 _MOBILE = re.compile(r'мобильн\w*|сотов\w*|\blte\b|\b[345]g\b|оператор\w*', re.I)
 _WIFI = re.compile(r'wi[ -]?fi|вай[ -]?ф\w*', re.I)
 _OPERATORS = {
@@ -26,6 +32,14 @@ _OPERATORS = {
 _REGIONS = {
     'Москва': re.compile(r'(?<!\w)москв\w*', re.I),
     'Санкт-Петербург': re.compile(r'(?<!\w)(?:санкт[ -]?петербург\w*|петербург\w*|питер\w*|спб)(?!\w)', re.I),
+    'ЦФО': re.compile(r'(?<!\w)цфо(?!\w)', re.I),
+    'СЗФО': re.compile(r'(?<!\w)сзфо(?!\w)', re.I),
+    'ПФО': re.compile(r'(?<!\w)пфо(?!\w)', re.I),
+    'УФО': re.compile(r'(?<!\w)уфо(?!\w)', re.I),
+    'СФО': re.compile(r'(?<!\w)сфо(?!\w)', re.I),
+    'ДФО': re.compile(r'(?<!\w)дфо(?!\w)', re.I),
+    'ЮФО': re.compile(r'(?<!\w)юфо(?!\w)', re.I),
+    'СКФО': re.compile(r'(?<!\w)скфо(?!\w)', re.I),
 }
 _FINDINGS = {
     'subscription_active': 'Панель показывает активную подписку.',
@@ -79,10 +93,33 @@ def format_context(facts, codes):
         parts.append('Текущая проверка панели недоступна или не выполнялась.')
     parts.append('Данные панели могут быть неактуальны после изменения подписки. '
                  'Не утверждай, что VPN, устройство или сеть клиента проверены. '
+                 'Высокий пинг и отсутствие подключения — разные симптомы. '
+                 'Для внешней проверки уточни точное название хоста, оператора и город или округ. '
                  'Если вопрос касается подключения, уточни недостающие данные по ситуации, '
                  'не более двух вопросов за раз; не спрашивай то, что уже ясно. '
                  'При неопределённости предложи помощь специалиста.')
     return '\n'.join(parts)
+
+
+def format_auto_evidence(value, *, now=None):
+    """Only recent, allowlisted facts enter the AI system context."""
+    if not isinstance(value, dict) or value.get('state') != 'done' or value.get('result') not in ('passed', 'failed'):
+        return ''
+    if value.get('operator') not in OPERATORS.values() or value.get('district') not in DISTRICTS.values():
+        return ''
+    checked = value.get('checked_at')
+    now = now or datetime.now(timezone.utc)
+    if not isinstance(checked, datetime) or not isinstance(now, datetime) or now.tzinfo is None:
+        return ''
+    # PyMongo returns UTC datetimes without tzinfo by default.
+    checked = checked.replace(tzinfo=timezone.utc) if checked.tzinfo is None else checked
+    age = (now - checked).total_seconds()
+    if not 0 <= age <= 1800:
+        return ''
+    verdict = 'прошла' if value['result'] == 'passed' else 'не прошла'
+    return (f'Недавняя автоматическая TCP-проверка одного выбранного хоста с одной точки '
+            f'{value["operator"]} · {value["district"]} {verdict}. '
+            'Это не проверка города клиента, устройства, VPN-туннеля или пинга; причину сбоя не устанавливает.')
 
 
 async def ticket_context(db, user_id, topic_id, settings):
@@ -91,7 +128,7 @@ async def ticket_context(db, user_id, topic_id, settings):
         return ''
     ticket = db.tickets.find_one({'client_id': user_id, 'topic_id': topic_id,
                                   'is_removed': {'$ne': True}, 'status': {'$ne': 'closed'}},
-                                 {'history': {'$slice': -12}})
+                                 {'history': {'$slice': -12}, 'auto_probe': 1})
     facts = extract(ticket.get('history')) if ticket else None
     if facts is None:
         return ''
@@ -113,4 +150,6 @@ async def ticket_context(db, user_id, topic_id, settings):
                 _CACHE[key] = (time.monotonic(), codes)
         except Exception:
             codes = []
-    return format_context(facts, codes)
+    context = format_context(facts, codes)
+    evidence = format_auto_evidence(ticket.get('auto_probe'))
+    return context + ('\n' + evidence if evidence else '')

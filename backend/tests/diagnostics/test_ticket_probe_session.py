@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 from diagnostics.bscheker_preview import Target
 from diagnostics.core import ProbeEvidence
-from diagnostics.probe_jobs import ProbeError, ProbeOutcome
+from diagnostics.probe_jobs import ProbeError, ProbeLimitError, ProbeOutcome
 from diagnostics.shared_probe_broker import BrokerQuote
 from diagnostics.ticket_probe import TicketProbe
 from diagnostics.ticket_probe_session import TicketProbeSession
@@ -103,6 +103,12 @@ class TicketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.broker.start_quoted.assert_not_awaited()
         self.broker.receipt.assert_not_awaited()
         self.assertEqual(self.tickets.doc['probe_session']['state'], 'quoted')
+
+    async def test_limit_rejection_clears_quote_without_unknown_charge(self):
+        await self.session.quote(**self.ids, selected_target_id='bridge')
+        self.broker.start_quoted.side_effect = ProbeLimitError('limit reached')
+        with self.assertRaises(ProbeLimitError): await self.session.start(**self.ids)
+        self.assertEqual(self.tickets.doc['probe_session']['state'], 'unavailable')
 
     async def test_completed_receipt_is_readable_without_new_paid_request(self):
         evidence = ProbeEvidence('bscheker-tcp', 'bridge', 'МТС', 'szfo', 'failed', self.now)

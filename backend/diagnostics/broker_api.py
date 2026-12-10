@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import sqlite3
 from typing import Mapping
 
 import httpx
@@ -15,7 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .bscheker_preview import PreviewError, Unit
-from .probe_jobs import ProbeError
+from .probe_jobs import ProbeError, ProbeLimitError
 from .probe_plan import ProbePlan
 from .shared_probe_broker import SharedProbeBroker
 
@@ -101,6 +102,18 @@ def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, 
         except (ProbeError, KeyError, ValueError, AttributeError, httpx.HTTPError):
             return reject(503, 'catalog_unavailable')
 
+    @app.get('/usage')
+    async def usage(request: Request):
+        if identity(request) is None:
+            return reject(403, 'not_authorized')
+        try:
+            data = broker.ledger.usage('shared-bscheker', broker.clock())
+            data.update(daily_limit=broker.DAILY_JOB_LIMIT, monthly_limit=broker.MONTHLY_JOB_LIMIT,
+                        budget_kopeks=broker.monthly_limit)
+            return JSONResponse(data, headers={'Cache-Control': 'no-store'})
+        except (ValueError, TypeError, OSError, sqlite3.Error):
+            return reject(503, 'usage_unavailable')
+
     @app.post('/quote')
     async def quote(request: Request):
         project = identity(request)
@@ -133,6 +146,8 @@ def create_probe_app(broker: SharedProbeBroker, *, project_tokens: Mapping[str, 
         try:
             result = await broker.start_quoted(project, value['quote_id'], **ids(value))
             return outcome(result)
+        except ProbeLimitError:
+            return reject(429, 'limit_reached')
         except (ProbeError, PreviewError, ValueError, httpx.HTTPError):
             return reject(409, 'start_unavailable')
 

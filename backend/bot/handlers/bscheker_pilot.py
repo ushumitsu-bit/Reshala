@@ -10,7 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from diagnostics.broker_client import RemoteProbeBroker
 from diagnostics.manual_probe_pilot import ManualPilotProbe, TARGET, TARGET_ID
-from diagnostics.probe_jobs import ProbeError
+from diagnostics.probe_jobs import ProbeError, ProbeLimitError
 from diagnostics.probe_plan import ProbePlan
 from diagnostics.probe_selection import DISTRICTS, PanelHostSource
 from diagnostics.selection_probe import SelectionProbe
@@ -104,7 +104,7 @@ async def handle_pilot(query, context, client_id, action):
         await query.answer('Нужен доступ и открытый тикет с подтверждённым чатом.', show_alert=True)
         return
 
-    if action == 'bs_quote' or action.startswith(('bp', 'bh', 'bo', 'bq')):
+    if action == 'bs_quote' or action.startswith(('bp', 'bh', 'bo', 'bq', 'bu')):
         from .bscheker_selection import handle_selection
         await handle_selection(query, session, ids, client_id, action)
         return
@@ -119,6 +119,12 @@ async def handle_pilot(query, context, client_id, action):
                 session.adapter._active_ticket(**ids)
                 await query.message.reply_text(_result_text(result),
                     reply_markup=None if result.state == 'done' else _recovery_markup(client_id, quote_id))
+            except ProbeLimitError:
+                try:
+                    session.adapter._active_ticket(**ids)
+                    await query.message.reply_text('Лимит проверок или интервал для тикета достигнут. Нового списания нет.')
+                except Exception:
+                    pass
             except Exception as exc:
                 logger.warning('BSCHEKER pilot start failed or outcome unknown: %s', type(exc).__name__)
                 try:

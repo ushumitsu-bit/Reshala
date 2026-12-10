@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from bot.handlers import bscheker_pilot as pilot
 from bot.keyboards import build_support_keyboard
 from diagnostics.core import ProbeEvidence
-from diagnostics.probe_jobs import ProbeError, ProbeOutcome
+from diagnostics.probe_jobs import ProbeError, ProbeLimitError, ProbeOutcome
 from diagnostics.shared_probe_broker import BrokerQuote
 from diagnostics.ticket_probe import TicketQuote
 from diagnostics.bscheker_preview import Unit
@@ -28,6 +28,9 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
         self.host = HostOption(host_alias('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', pilot.TARGET), 'test host', pilot.TARGET)
         self.unit = Unit('mts|пфо|on', 'МТС', 'pfo')
         self.session.adapter.choices = AsyncMock(return_value=([self.host], [(self.unit, True)]))
+        self.session.adapter.broker = types.SimpleNamespace(usage=AsyncMock(return_value={
+            'daily_count': 3, 'daily_limit': 5, 'monthly_count': 3, 'monthly_limit': 100,
+            'spent_kopeks': 60, 'budget_kopeks': 50000}))
         self.tasks = []
         def create_task(coro):
             self.tasks.append(coro)
@@ -62,6 +65,13 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
         await pilot.handle_pilot(self.query, self.context, 123, 'bo' + self.host.alias + '_mts')
         self.session.quote.assert_not_awaited()
 
+    async def test_staff_can_view_shared_usage_without_paid_call(self):
+        await pilot.handle_pilot(self.query, self.context, 123, 'bu')
+        self.session.adapter.broker.usage.assert_awaited_once()
+        self.session.quote.assert_not_awaited()
+        self.session.start.assert_not_awaited()
+        self.assertIn('3/5', self.message.reply_text.await_args.args[0])
+
     async def test_offline_point_is_never_quoted(self):
         self.session.adapter.choices.return_value = ([self.host], [(self.unit, False)])
         await pilot.handle_pilot(self.query, self.context, 123, 'bq' + self.host.alias + '_' + unit_alias(self.unit))
@@ -86,6 +96,13 @@ class PilotTests(unittest.IsolatedAsyncioTestCase):
                                                      expected_quote_id='valid-quote')
         self.assertIn('не прошла', self.message.reply_text.await_args.args[0])
         self.assertNotIn('не подтверждён', self.message.reply_text.await_args.args[0])
+
+    async def test_limit_rejection_does_not_claim_an_unknown_charge(self):
+        self.session.start.side_effect = ProbeLimitError('limit reached')
+        await pilot.handle_pilot(self.query, self.context, 123, 'bcvalid-quote')
+        await self.tasks.pop()
+        self.session.receipt.assert_not_awaited()
+        self.assertIn('Лимит', self.message.reply_text.await_args.args[0])
 
     async def test_denies_wrong_chat_and_inactive_ticket(self):
         self.message.chat.id = -100

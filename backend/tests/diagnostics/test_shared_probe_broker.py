@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 
 from diagnostics.bscheker_preview import Target, Unit
-from diagnostics.probe_jobs import ProbeError, ProbeLedger
+from diagnostics.probe_jobs import ProbeError, ProbeLedger, ProbeLimitError
 from diagnostics.probe_plan import ProbePlan
 from diagnostics.shared_probe_broker import SharedProbeBroker
 
@@ -77,6 +77,36 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             other = await broker.quote('saccess', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
             with self.assertRaises(ProbeError): await broker.start_quoted('saccess', other.quote_id, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
         self.assertEqual(len(self.calls), 1)
+
+    async def test_ticket_cooldown_does_not_depend_on_staff_identity(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+            broker = self.broker(client)
+            broker.targets['devx']['entry2'] = Target('second.example.com', 443)
+            first = await broker.quote('devx', self.plan, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+            await broker.start_quoted('devx', first.quote_id, staff_id=5, client_id=123, chat_id=-99, ticket_id=7)
+            other_plan = ProbePlan('ready_for_quote', 'entry2', self.unit)
+            second = await broker.quote('devx', other_plan, staff_id=6, client_id=123, chat_id=-99, ticket_id=7)
+            with self.assertRaises(ProbeError):
+                await broker.start_quoted('devx', second.quote_id, staff_id=6, client_id=123, chat_id=-99, ticket_id=7)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_daily_job_count_is_shared_between_projects(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+            broker = self.broker(client)
+            for n in range(6):
+                project = 'devx' if n % 2 == 0 else 'saccess'
+                alias = 'extra' + str(n)
+                broker.targets[project][alias] = Target('host' + str(n) + '.example.com', 443)
+                plan = ProbePlan('ready_for_quote', alias, self.unit)
+                ids = {'staff_id': 5, 'client_id': 123 + n, 'chat_id': -99, 'ticket_id': 7 + n}
+                quote = await broker.quote(project, plan, **ids)
+                broker._last_finished = 0
+                if n < 5:
+                    await broker.start_quoted(project, quote.quote_id, **ids)
+                else:
+                    with self.assertRaises(ProbeLimitError):
+                        await broker.start_quoted(project, quote.quote_id, **ids)
+        self.assertEqual(len(self.calls), 5)
 
     async def test_quote_bound_to_project_and_single_use(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:

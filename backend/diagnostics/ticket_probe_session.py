@@ -7,7 +7,7 @@ import uuid
 
 from pymongo import ReturnDocument
 
-from .probe_jobs import ProbeError, ProbeOutcome
+from .probe_jobs import ProbeError, ProbeLimitError, ProbeOutcome, ProbePreflightError
 from .ticket_probe import TicketProbe, TicketQuote
 
 
@@ -80,6 +80,9 @@ class TicketProbeSession:
         current = base | {'probe_session.version': session['version'], 'probe_session.state': 'starting'}
         try:
             result = await self.adapter.start_quoted(**ids, quote_id=session['quote_id'])
+        except (ProbeLimitError, ProbePreflightError):
+            self.adapter.db.tickets.update_one(current, {'$set': {'probe_session.state': 'unavailable'}})
+            raise
         except Exception:
             # A lost response might hide a charge; never create a new job here.
             self.adapter.db.tickets.update_one(current, {'$set': {'probe_session.state': 'unknown'}})

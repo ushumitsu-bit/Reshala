@@ -25,6 +25,15 @@ async def handle_selection(query, session, ids, client_id, action):
     """Quote only after explicit host and available operator/district choice."""
     await query.answer('Загружаю варианты…')
     try:
+        if action == 'bu':
+            data = await session.adapter.broker.usage()
+            await query.message.reply_text('📊 Общий лимит координатора DevX и S-Access\n'
+                f'Сегодня: {data["daily_count"]}/{data["daily_limit"]} новых проверок.\n'
+                f'За месяц: {data["monthly_count"]}/{data["monthly_limit"]} новых проверок.\n'
+                f'Учтено или зарезервировано: {data["spent_kopeks"] / 100:.2f} ₽ '
+                f'из {data["budget_kopeks"] / 100:.2f} ₽.\n'
+                'Другие интеграции BSCHEKER здесь не учитываются.')
+            return
         hosts, units = await session.adapter.choices(**ids)
         if action == 'bs_quote' or re.fullmatch(r'bp\d{1,3}', action):
             page = 0 if action == 'bs_quote' else int(action[2:])
@@ -43,6 +52,7 @@ async def handle_selection(query, session, ids, client_id, action):
             if not rows:
                 await query.message.reply_text('Нет доступных TCP-хостов для проверки. Hysteria работает по UDP.')
                 return
+            rows.append([InlineKeyboardButton('📊 Лимит проверок', callback_data=_callback(client_id, 'bu'))])
             await query.message.reply_text(f'📡 Выберите хост для TCP-проверки ({page+1}/{pages}).\n'
                 'UDP/Hysteria и служебные разделители не показаны.', reply_markup=InlineKeyboardMarkup(rows))
             return

@@ -420,6 +420,13 @@ async def handle_client_message(update: Update, context: ContextTypes.DEFAULT_TY
     
     # Отладочные логи
     logger.info(f"[AI DECISION] user_id={user_id}, ai_disabled={ai_disabled}, should_reply={should_reply}, is_suspicious={is_suspicious}, has_provided_proof={has_provided_proof}, text={text[:50] if text else 'None'}")
+
+    if should_reply and config.get('ai_enabled', True) and not is_suspicious and db is not None and thread_id and support_group_id:
+        try:
+            from bot.handlers.auto_probe_runner import schedule
+            schedule(context, client_id=int(user_id), chat_id=int(support_group_id), ticket_id=int(thread_id))
+        except Exception as e:
+            logger.warning('Automatic probe scheduling failed: %s', type(e).__name__)
     
     if should_reply:
         ai_message = text if text.strip() else "[Пользователь прислал данные]"

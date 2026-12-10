@@ -11,7 +11,7 @@ import httpx
 
 from .core import ProbeEvidence
 from .bscheker_preview import PreviewError, Target, Unit, _target_string
-from .probe_jobs import ProbeError, ProbeOutcome
+from .probe_jobs import ProbeError, ProbeLimitError, ProbeOutcome
 from .probe_plan import ProbePlan
 from .shared_probe_broker import BrokerQuote
 
@@ -51,6 +51,12 @@ class RemoteProbeBroker:
             response = await self._client.post(self._base + path, headers=self._headers,
                                                json=data, follow_redirects=False,
                                                timeout=httpx.Timeout(total, connect=5))
+            if path == '/start' and response.status_code == 429:
+                try:
+                    if response.json().get('error') == 'limit_reached':
+                        raise ProbeLimitError('probe limit reached')
+                except (ValueError, TypeError, AttributeError):
+                    pass
             response.raise_for_status()
             body = response.json()
             if not isinstance(body, dict):
@@ -88,6 +94,20 @@ class RemoteProbeBroker:
             return safe_targets, safe_units
         except (httpx.HTTPError, ValueError, TypeError, KeyError, PreviewError, AttributeError) as exc:
             raise ProbeError('broker catalogue unavailable') from exc
+
+    async def usage(self) -> dict[str, int]:
+        try:
+            response = await self._client.get(self._base + '/usage', headers=self._headers,
+                                              follow_redirects=False, timeout=httpx.Timeout(10, connect=5))
+            response.raise_for_status()
+            data = response.json()
+            keys = {'daily_count', 'daily_limit', 'monthly_count', 'monthly_limit', 'spent_kopeks', 'budget_kopeks'}
+            if (not isinstance(data, dict) or set(data) != keys
+                    or any(type(data[key]) is not int or data[key] < 0 for key in keys)):
+                raise ValueError('invalid usage')
+            return data
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            raise ProbeError('broker usage unavailable') from exc
 
     async def quote(self, project: str, plan: ProbePlan, *, staff_id: int, client_id: int,
                     chat_id: int, ticket_id: int) -> BrokerQuote:

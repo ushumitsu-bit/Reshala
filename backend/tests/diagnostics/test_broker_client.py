@@ -10,7 +10,7 @@ import httpx
 from diagnostics.broker_api import create_probe_app
 from diagnostics.broker_client import RemoteProbeBroker
 from diagnostics.bscheker_preview import Target, Unit
-from diagnostics.probe_jobs import ProbeError, ProbeLedger
+from diagnostics.probe_jobs import ProbeError, ProbeLimitError, ProbeLedger
 from diagnostics.probe_plan import ProbePlan
 from diagnostics.shared_probe_broker import SharedProbeBroker
 from diagnostics.ticket_probe import TicketProbe
@@ -41,6 +41,19 @@ class BrokerClientTests(unittest.IsolatedAsyncioTestCase):
                     'http://user:pass@127.0.0.1:1234', 'http://127.0.0.1:1234/path', 'http://127.0.0.1'):
             with self.assertRaises(ValueError):
                 RemoteProbeBroker(project='devx', token=self.token, base_url=url, client=None)
+
+    async def test_authenticated_limit_rejection_is_distinct_from_unknown_outcome(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: httpx.Response(429, json={'error': 'limit_reached'}))) as client:
+            remote = RemoteProbeBroker(project='devx', token=self.token,
+                                       base_url='http://127.0.0.1:8123', client=client)
+            with self.assertRaises(ProbeLimitError): await remote._post('/start', {})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: httpx.Response(429, json={'error': 'other'}))) as client:
+            remote = RemoteProbeBroker(project='devx', token=self.token,
+                                       base_url='http://127.0.0.1:8123', client=client)
+            with self.assertRaises(ProbeError) as ctx: await remote._post('/start', {})
+            self.assertNotIsInstance(ctx.exception, ProbeLimitError)
 
     async def test_complete_ticket_quote_and_confirm_through_asgi(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.provider)) as provider:

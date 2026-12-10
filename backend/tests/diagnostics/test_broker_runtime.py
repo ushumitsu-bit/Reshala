@@ -58,6 +58,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.status_code, 409)
         self.assertEqual(self.calls, [])
 
+    async def test_usage_is_authorized_and_reports_shared_limits(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.provider)) as provider:
+            app = build_runtime(self.config, provider)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('127.0.0.1', 42)),
+                                         base_url='http://broker') as client:
+                rejected = await client.get('/usage', headers={'Authorization': 'Bearer ' + 'x' * 40})
+                self.assertEqual(rejected.status_code, 403)
+                result = await client.get('/usage', headers={'Authorization': 'Bearer ' + self.token})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual((result.json()['daily_limit'], result.json()['monthly_limit']), (5, 100))
+                self.assertEqual(result.json()['budget_kopeks'], 50000)
+
     async def test_enabled_runtime_rechecks_live_unit_and_price(self):
         self.config['enabled'] = True
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.provider)) as provider:
