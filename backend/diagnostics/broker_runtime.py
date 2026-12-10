@@ -21,6 +21,9 @@ from .shared_probe_broker import SharedProbeBroker
 _OPERATORS = {'МТС': 'mts', 'Билайн': 'beeline', 'МегаФон': 'megafon',
               'Т2': 'tele2', 'Yota': 'yota'}
 _DISTRICTS = {'cfo', 'szfo', 'pfo', 'urfo', 'sfo', 'dfo', 'yufo', 'skfo', 'kgd', 'krym'}
+_PROVIDER_DISTRICTS = {'cfo': 'цфо', 'szfo': 'сзфо', 'pfo': 'пфо', 'urfo': 'уфо',
+                       'sfo': 'сфо', 'dfo': 'дфо', 'yufo': 'юфо', 'skfo': 'скфо',
+                       'kgd': 'kgd', 'krym': 'krym'}
 _KEYS = {'enabled', 'provider_url', 'provider_key_file', 'binding_key_file', 'data_dir',
          'monthly_limit_kopeks', 'per_job_limit_kopeks', 'port', 'projects', 'units'}
 
@@ -165,7 +168,9 @@ def build_runtime(config: dict, client: httpx.AsyncClient):
         op, region, ident = raw['operator'], raw['region'], raw['identifier']
         if (not isinstance(op, str) or not isinstance(region, str) or op not in _OPERATORS
                 or region not in _DISTRICTS or not isinstance(ident, str)
-                or ident != f'{_OPERATORS[op]}|{region}|on' or ident in units):
+                or ident not in {f'{_OPERATORS[op]}|{region}|on',
+                                 f'{_OPERATORS[op]}|{_PROVIDER_DISTRICTS[region]}|on'}
+                or ident in units):
             raise ValueError('invalid unit')
         units[ident] = Unit(ident, op, region)
     ledger_path = data_dir / 'broker.sqlite'

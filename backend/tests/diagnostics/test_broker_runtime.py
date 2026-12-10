@@ -85,6 +85,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError): build_runtime(self.config | change, provider)
         self.assertEqual(self.calls, [])
 
+    async def test_provider_unit_key_with_cyrillic_district_is_accepted(self):
+        self.config['enabled'] = True
+        self.config['units'] = [{'identifier': 'mts|пфо|on', 'operator': 'МТС', 'region': 'pfo'}]
+        def provider(req):
+            if req.url.path.endswith('/operators'):
+                return httpx.Response(200, json={'units': [{'op_key': 'mts|пфо|on', 'operator': 'mts',
+                    'region_code': 'pfo', 'dpi': 'on', 'probeable': True}]})
+            body = json.loads(req.content)
+            return httpx.Response(200, json={'cost_credits': 20, 'n_targets': 1,
+                                            'selected_units': body['operators']})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as provider_client:
+            app = build_runtime(self.config, provider_client)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('127.0.0.1', 42)),
+                                         base_url='http://broker') as client:
+                quote = await client.post('/quote', headers={'Authorization': 'Bearer ' + self.token},
+                    json={'staff_id': 5, 'client_id': 123, 'chat_id': -99, 'ticket_id': 7,
+                          'target_id': 'entry', 'unit_id': 'mts|пфо|on'})
+                self.assertEqual(quote.status_code, 200)
+                self.assertEqual(quote.json()['cost_kopeks'], 20)
+
     def test_owner_only_config_and_singleton_lock(self):
         config_path = self.root / 'config.json'
         config_path.write_text(json.dumps(self.config, ensure_ascii=True), encoding='ascii')
