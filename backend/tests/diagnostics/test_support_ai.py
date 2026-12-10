@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 spec = importlib.util.spec_from_file_location('staged_client', str(Path(__file__).resolve().parents[2] / 'bot/handlers/support_client.py'))
@@ -47,6 +48,29 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await module.get_ai_reply(self.ctx, 'VPN не работает', 123))
         self.incident.assert_not_awaited()
         self.chat.assert_not_called()
+
+    async def test_network_complaint_does_not_receive_a_standalone_farewell(self):
+        self.chat.return_value = 'Если понадобится ещё помощь — дайте знать! 🙂'
+        reply = await module.get_ai_reply(self.ctx, 'VPN плохо работает, высокий пинг через LTE МТС в СПБ', 123)
+        self.assertIn('проблема ещё не решена', reply)
+        self.assertIn('сервер', reply)
+        self.assertEqual(self.ctx.user_data['ai_history'][-1]['content'], reply)
+
+    async def test_farewell_is_preserved_when_customer_is_not_reporting_a_problem(self):
+        self.chat.return_value = 'Если понадобится ещё помощь — дайте знать! 🙂'
+        self.assertEqual(await module.get_ai_reply(self.ctx, 'Спасибо!', 123), self.chat.return_value)
+
+    def test_only_history_since_this_ticket_was_created_is_used(self):
+        created = datetime.now(timezone.utc)
+        self.ctx.user_data['ai_history'] = [
+            {'role': 'user', 'content': 'old', 'timestamp': (created - timedelta(hours=2)).isoformat()},
+            {'role': 'assistant', 'content': 'new', 'timestamp': (created + timedelta(seconds=1)).isoformat()},
+        ]
+        db = types.SimpleNamespace(tickets=types.SimpleNamespace(find_one=Mock(return_value={'created_at': created.replace(tzinfo=None)})))
+        history = module.ticket_conversation_history(self.ctx, db, 123, 7)
+        self.assertEqual([x['content'] for x in history], ['new'])
+        db.tickets.find_one.return_value = None
+        self.assertEqual(module.ticket_conversation_history(self.ctx, db, 123, 7), [])
 
 
 if __name__ == '__main__': unittest.main()

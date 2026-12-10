@@ -1,12 +1,13 @@
 import logging
 import asyncio
+import re
 from datetime import datetime, timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from pymongo.errors import DuplicateKeyError
 from services.ai.manager import AIProviderManager
 from services.ai.context import build_system_prompt, build_knowledge_context
-from diagnostics.incident_context import ticket_context
+from diagnostics.incident_context import ticket_context, extract as extract_incident
 
 from utils.support_common import (
     build_support_header, format_bytes, format_user_context, get_topic_name, 
@@ -39,6 +40,47 @@ async def _get_creation_lock(user_id):
 def get_conversation_history(context, user_id: int, max_messages: int = 10) -> list:
     history = context.user_data.get("ai_history", [])
     return history[-max_messages:] if history else []
+
+
+def ticket_conversation_history(context, db, user_id: int, topic_id, max_messages: int = 10) -> list:
+    """Never include an earlier ticket's persisted AI history in the current one."""
+    if type(topic_id) is not int or topic_id <= 0:
+        return []
+    try:
+        ticket = db.tickets.find_one({'client_id': user_id, 'topic_id': topic_id,
+                                      'is_removed': {'$ne': True}, 'status': {'$ne': 'closed'}},
+                                     {'created_at': 1})
+        created = ticket.get('created_at') if ticket else None
+        if not isinstance(created, datetime):
+            return []
+        created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created
+        result = []
+        for item in get_conversation_history(context, user_id, max_messages):
+            if not isinstance(item, dict) or item.get('role') not in ('user', 'assistant') or not isinstance(item.get('content'), str):
+                continue
+            stamp = datetime.fromisoformat(item['timestamp'].replace('Z', '+00:00'))
+            if stamp.tzinfo is not None and stamp >= created:
+                result.append(item)
+        return result
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return []
+    except Exception:
+        logger.warning('Ticket conversation history unavailable')
+        return []
+
+
+def guard_unresolved_reply(user_message: str, reply: str) -> str:
+    """Replace a standalone farewell when the current message describes a network problem."""
+    if not isinstance(reply, str) or not isinstance(user_message, str):
+        return reply
+    incident = extract_incident([{'role': 'client', 'content': user_message}])
+    normalized = ' '.join(re.sub(r'[^\w\s]', ' ', reply.casefold()).split())
+    farewell = re.fullmatch(r'если (?:вам )?понадобится ещ[её] помощь (?:то )?(?:дайте знать|напишите|обращайтесь)', normalized)
+    if incident is not None and farewell:
+        return ('Понимаю, проблема ещё не решена. Уточните, пожалуйста, какой сервер выбран '
+                'и открываются ли сайты при подключении. Если нужна помощь специалиста, '
+                'нажмите «Вызвать менеджера».')
+    return reply
 
 def save_to_conversation(context, role: str, content: str):
     if "ai_history" not in context.user_data:
@@ -129,7 +171,7 @@ async def get_ai_reply(context, user_message: str, user_id: int, user_name: str 
     except Exception:
         logger.warning('Ticket incident context unavailable')
 
-    history = get_conversation_history(context, user_id)
+    history = ticket_conversation_history(context, db, user_id, context.user_data.get('topic_id'))
     messages = [{"role": "system", "content": system_prompt}]
     
     for msg in history:
@@ -142,6 +184,7 @@ async def get_ai_reply(context, user_message: str, user_id: int, user_name: str 
     
     if reply:
         reply = filter_ai_thinking(reply)
+        reply = guard_unresolved_reply(user_message, reply)
         save_to_conversation(context, "assistant", reply)
     
     return reply
