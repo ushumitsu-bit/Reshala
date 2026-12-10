@@ -112,6 +112,13 @@ async def get_ai_reply(context, user_message: str, user_id: int, user_name: str 
     # тот же, что в тест-чате мини-аппа.
     kb_context = build_knowledge_context(db, user_message, limit=4)
     system_prompt = build_system_prompt(config, user_context=user_context, kb_context=kb_context)
+    system_prompt += (
+        '\n\nПри диагностике подключения статус подписки сам по себе не доказывает причину ошибки '
+        'и не подтверждает работу VPN. Не обещай, что после продления или смены сервера '
+        'всё обязательно заработает. Назови проверенные факты и попроси проверить подключение '
+        'после действия. Не обещай условную автоматическую передачу менеджеру: при необходимости '
+        'предложи кнопку вызова менеджера; о передаче сообщай, только когда делаешь её сейчас.'
+    )
 
     # Only bounded, allowlisted facts from this user's active ticket are added.
     # A lookup failure must never break ordinary support replies.

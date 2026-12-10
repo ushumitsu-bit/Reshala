@@ -86,8 +86,18 @@ def check_access(user_id):
 def should_escalate(reply_text):
     if not reply_text:
         return True
-    lower = reply_text.lower()
-    return any(trigger in lower for trigger in ESCALATION_TRIGGERS)
+    # A hypothetical fallback must not stop AI before the customer has tried
+    # the proposed steps. A separate unconditional handoff still escalates.
+    for sentence in re.split(r'[.!?;\n]+', reply_text.lower()):
+        condition = re.search(
+            r'\bесли\b[^.!?;\n]{0,160}?(?:не\s+(?:помог\w*|сработ\w*|получ\w*|реш\w*|заработ\w*)|проблем\w*\s+сохран\w*)',
+            sentence,
+        )
+        for trigger in ESCALATION_TRIGGERS:
+            position = sentence.find(trigger)
+            if position >= 0 and not (condition and position > condition.start()):
+                return True
+    return False
 
 def detect_subscription_link(text: str) -> str:
     """Попытка найти ссылку подписки в тексте"""

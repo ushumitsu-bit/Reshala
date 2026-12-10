@@ -31,7 +31,8 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         reply = await module.get_ai_reply(self.ctx, 'VPN не работает', 123)
         self.assertIn('уточните', reply)
         messages = self.chat.call_args.args[0]
-        self.assertEqual(messages[0]['content'], 'system\n\nПРОВЕРЕННЫЙ КОНТЕКСТ')
+        self.assertIn('не доказывает причину ошибки', messages[0]['content'])
+        self.assertIn('ПРОВЕРЕННЫЙ КОНТЕКСТ', messages[0]['content'])
         self.assertEqual(messages[-1]['content'], 'VPN не работает')
         self.assertEqual(self.incident.await_args.args[1:3], (123, 7))
 
@@ -39,7 +40,7 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.incident.side_effect = RuntimeError('secret')
         reply = await module.get_ai_reply(self.ctx, 'VPN не работает', 123)
         self.assertIn('уточните', reply)
-        self.assertEqual(self.chat.call_args.args[0][0]['content'], 'system')
+        self.assertIn('не доказывает причину ошибки', self.chat.call_args.args[0][0]['content'])
 
     async def test_disabled_ai_does_not_run_diagnostics(self):
         module.get_settings.return_value = {'ai_enabled': False}
